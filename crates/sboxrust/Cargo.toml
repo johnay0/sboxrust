@@ -1,0 +1,27 @@
+[package]
+name = "sboxrust"
+description = "Cross-platform GUI for the sing-box proxy core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+sbox-core.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+log.workspace = true
+eframe = { version = "0.37", default-features = false, features = ["glow", "x11", "wayland", "default_fonts", "accesskit", "persistence"] }
+egui = "0.37"
+egui_extras = "0.37"
+arboard = { version = "3", default-features = false }
+qrcodegen = "1.8"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+
+[build-dependencies]
+winresource = "0.1"
+
+[lints]
+workspace = true

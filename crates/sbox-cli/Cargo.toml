@@ -1,0 +1,22 @@
+[package]
+name = "sbox-cli"
+description = "Headless command line for sboxrust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "sbox"
+path = "src/main.rs"
+
+[dependencies]
+sbox-core.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+clap = { version = "4", features = ["derive"] }
+ctrlc = "3"
+
+[lints]
+workspace = true

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=sboxrust
+GenericName=Proxy client
+Comment=GUI for the sing-box proxy core
+Exec=sboxrust
+Icon=sboxrust
+Terminal=false
+Categories=Network;
+Keywords=proxy;vpn;sing-box;vless;vmess;trojan;shadowsocks;hysteria;tuic;
+StartupWMClass=sboxrust

@@ -1,0 +1,32 @@
+[package]
+name = "sbox-core"
+description = "Engine of sboxrust: share links, subscriptions, sing-box config generation and core process control"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true
+base64 = "0.22"
+percent-encoding = "2.3"
+serde_yaml_ng = "0.10"
+ureq = { version = "3", default-features = false, features = ["rustls", "gzip", "socks-proxy", "json"] }
+directories = "6"
+flate2 = "1"
+tar = "0.4"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_Networking_WinInet", "Win32_Security", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Console", "Win32_System_Registry"] }
+
+[lints]
+workspace = true
