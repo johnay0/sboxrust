@@ -18,7 +18,7 @@ jobs:
         os: [ubuntu-24.04, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
@@ -38,7 +38,7 @@ jobs:
     name: End-to-end with the real sing-box core
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build the CLI
@@ -47,7 +47,7 @@ jobs:
         run: scripts/e2e.sh target/debug/sbox
       - name: GUI starts (Xvfb)
         run: |
-          sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libgl-dev xvfb libgl1-mesa-dri
+          sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libgl-dev xvfb libgl1-mesa-dri libxkbcommon-x11-0
           cargo build -p sboxrust --locked
           export SBOXRUST_DATA_DIR=$(mktemp -d)
           xvfb-run -a -s "-screen 0 1280x800x24" timeout 15 target/debug/sboxrust || code=$?

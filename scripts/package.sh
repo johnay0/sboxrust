@@ -58,7 +58,7 @@ Section: net
 Priority: optional
 Architecture: $ARCH
 Installed-Size: $SIZE
-Depends: libc6, libgl1, libxkbcommon0
+Depends: libc6, libgl1, libxkbcommon0, libxkbcommon-x11-0
 Recommends: pkexec | policykit-1, libcap2-bin
 Maintainer: sboxrust developers <noreply@github.com>
 Homepage: https://github.com/johnay0/sboxrust

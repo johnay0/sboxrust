@@ -66,7 +66,7 @@ Download the archive for your system from [Releases](https://github.com/johnay0/
 release bundles the official sing-box core.
 
 - **Linux:** the `.deb` (`sudo apt install ./sboxrust_*.deb`), or the `.tar.gz` (extract it and run
-  `./sboxrust`).
+  `./sboxrust`). The tarball needs `libxkbcommon-x11-0` and OpenGL (`libgl1`), which most desktops already have.
 - **Windows:** extract the `.zip` and run `sboxrust.exe`.
 - **macOS:** open the `.dmg` and drag sboxrust to Applications. The app is not notarized, so the first time,
   right-click it and choose **Open** (or run `xattr -dr com.apple.quarantine /Applications/sboxrust.app`).
