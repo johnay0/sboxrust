@@ -288,11 +288,12 @@ mod imp {
                 (quit.id().clone(), TrayCmd::Quit),
             ];
             let (mtx, mctx) = (tx.clone(), ctx.clone());
-            MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
+            // muda 0.22 takes the handler as an `Arc`.
+            MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |e: MenuEvent| {
                 if let Some((_, cmd)) = ids.iter().find(|(id, _)| *id == e.id) {
                     send(&mtx, &mctx, *cmd);
                 }
-            }));
+            })));
             // A left click on the icon brings the window back (the menu is on the right click).
             TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
                 if let TrayIconEvent::Click {
