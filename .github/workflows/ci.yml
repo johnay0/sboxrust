@@ -53,3 +53,17 @@ jobs:
           xvfb-run -a -s "-screen 0 1280x800x24" timeout 15 target/debug/sboxrust || code=$?
           # timeout's 124 means the window ran until killed, i.e. it started fine.
           [ "${code:-0}" = 124 ] || { echo "GUI exited early with $code"; exit 1; }
+
+  tray:
+    name: Tray and close-to-tray (Linux)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Dependencies
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libgl-dev libxkbcommon-x11-0 libgl1-mesa-dri xvfb xdotool dbus python3-gi
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build -p sboxrust -p sbox-cli --locked
+      - name: Tray menu, connect from tray, X hides, single instance, Quit, start minimized
+        run: dbus-run-session -- xvfb-run -a scripts/tray-test.sh target/debug

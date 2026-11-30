@@ -56,6 +56,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             )
         }
         Dialog::Privileges => privileges(app, ctx),
+        Dialog::CloseToTray => close_to_tray(app, ctx),
         Dialog::Qr {
             title,
             link,
@@ -366,6 +367,33 @@ fn parse_edit(json: &str, extra: &str) -> Result<(Value, Vec<Value>), String> {
         serde_json::from_str(extra).map_err(|e| format!("Helper outbounds: {e}"))?
     };
     Ok((v, extra_v))
+}
+
+fn close_to_tray(app: &mut App, ctx: &egui::Context) -> Outcome {
+    modal(ctx, "closetray", 420.0, |ui| {
+        ui.heading("Keep running in the tray?");
+        ui.label("Closing the window can keep sboxrust running in the system tray, so your connection stays up. Use Quit in the tray menu to exit.");
+        ui.weak("You can change this later in Settings → Application.");
+        ui.add_space(8.0);
+        let mut out = Outcome::Keep;
+        ui.horizontal(|ui| {
+            if ui.button("Minimize to tray").clicked() {
+                app.settings.close_to_tray = true;
+                app.settings.tray_hint_shown = true;
+                app.save_settings();
+                app.hide_window(ui.ctx());
+                out = Outcome::Close;
+            }
+            if ui.button("Quit").clicked() {
+                app.settings.close_to_tray = false;
+                app.settings.tray_hint_shown = true;
+                app.save_settings();
+                app.quit(ui.ctx());
+                out = Outcome::Close;
+            }
+        });
+        out
+    })
 }
 
 fn privileges(app: &mut App, ctx: &egui::Context) -> Outcome {

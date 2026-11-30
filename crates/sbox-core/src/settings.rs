@@ -130,6 +130,10 @@ pub struct Settings {
     // App
     pub theme: Theme,
     pub start_minimized: bool,
+    /// The window's close button hides it to the tray (when a tray is available).
+    pub close_to_tray: bool,
+    /// The first-close explanation was shown.
+    pub tray_hint_shown: bool,
     pub connect_on_start: bool,
     pub last_group: u64,
 }
@@ -171,6 +175,8 @@ impl Default for Settings {
             custom_config: String::new(),
             theme: Theme::System,
             start_minimized: false,
+            close_to_tray: true,
+            tray_hint_shown: false,
             connect_on_start: false,
             last_group: crate::model::DEFAULT_GROUP,
         }

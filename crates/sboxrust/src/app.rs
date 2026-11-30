@@ -1,5 +1,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use egui::{Color32, RichText};
@@ -11,9 +13,24 @@ use sbox_core::settings::{Settings, Theme};
 use sbox_core::util::{human_bytes, now_secs};
 
 use crate::backend::{Backend, ConnectError, Event};
+use crate::tray::{Tray, TrayCmd, TrayState};
 use crate::views;
 
 const MAX_LOG_LINES: usize = 5000;
+
+/// Set by code that closes the window to really exit (e.g. the elevated restart), so the close is not turned
+/// into "minimize to tray".
+pub static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// How the app was started; decided in `main` before the window exists.
+pub struct Startup {
+    pub data_dir: PathBuf,
+    pub connect: bool,
+    pub hidden: bool,
+    /// The window can be hidden and shown again (false on native Wayland).
+    pub can_hide: bool,
+    pub instance: Option<crate::instance::Primary>,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -54,6 +71,7 @@ pub enum Dialog {
         id: u64,
     },
     Privileges,
+    CloseToTray,
     Qr {
         title: String,
         link: String,
@@ -121,6 +139,15 @@ pub struct App {
     pending_connect: bool,
     pub sort: SortBy,
     pub countries_edit: Option<String>,
+    tray: Option<Tray>,
+    /// Kept so the command channel stays open even with no tray and no single-instance listener.
+    _cmd_tx: Sender<TrayCmd>,
+    cmd_rx: Receiver<TrayCmd>,
+    can_hide: bool,
+    pub window_hidden: bool,
+    quitting: bool,
+    /// Started minimized: eframe shows the window after its first frame anyway, so it is hidden again then.
+    hide_after_first_frame: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -131,8 +158,21 @@ pub enum SortBy {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext, data_dir: PathBuf, connect: bool) -> Self {
+    pub fn new(cc: &eframe::CreationContext, startup: Startup) -> Self {
+        let Startup {
+            data_dir,
+            connect,
+            hidden,
+            can_hide,
+            instance,
+        } = startup;
         crate::fonts::install(&cc.egui_ctx);
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+        if let Some(primary) = instance {
+            let (tx, ctx) = (cmd_tx.clone(), cc.egui_ctx.clone());
+            primary.serve(move || crate::tray::send(&tx, &ctx, TrayCmd::Show));
+        }
+        let tray = Tray::new(&cc.egui_ctx, cmd_tx.clone());
         let settings = Settings::load(&data_dir);
         let store = match Store::load(&data_dir) {
             Ok(s) => s,
@@ -186,11 +226,90 @@ impl App {
             pending_connect: false,
             sort: SortBy::None,
             countries_edit: None,
+            tray,
+            _cmd_tx: cmd_tx,
+            cmd_rx,
+            can_hide,
+            window_hidden: false,
+            quitting: false,
+            hide_after_first_frame: false,
         };
+        // Start in the tray only when there is a tray to come back from.
+        if hidden && app.tray_usable() {
+            app.hide_after_first_frame = true;
+            cc.egui_ctx.request_repaint();
+        }
         if connect || app.settings.connect_on_start {
             app.connect();
         }
         app
+    }
+
+    // ---------- window & tray ----------
+
+    /// Closing can hide to the tray: a tray host shows our icon and the window can be shown again.
+    pub fn tray_usable(&self) -> bool {
+        self.can_hide && self.tray.as_ref().is_some_and(Tray::available)
+    }
+
+    pub fn hide_window(&mut self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        self.window_hidden = true;
+    }
+
+    pub fn show_window(&mut self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        self.window_hidden = false;
+        ctx.request_repaint();
+    }
+
+    pub fn quit(&mut self, ctx: &egui::Context) {
+        self.quitting = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    fn handle_commands(&mut self, ctx: &egui::Context) {
+        while let Ok(cmd) = self.cmd_rx.try_recv() {
+            match cmd {
+                TrayCmd::Show => self.show_window(ctx),
+                TrayCmd::ToggleConnection => self.toggle_connection(),
+                TrayCmd::Quit => self.quit(ctx),
+            }
+        }
+        if let Some(t) = self.tray.as_mut() {
+            let profile = self
+                .running_profile
+                .and_then(|id| self.store.profile(id))
+                .map(|p| p.name.clone());
+            t.update(TrayState {
+                connected: self.status == Status::Running,
+                busy: self.status == Status::Connecting,
+                profile,
+            });
+        }
+    }
+
+    /// The window's X: hide to the tray when possible, otherwise quit.
+    fn handle_close(&mut self, ctx: &egui::Context) {
+        if !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        if self.quitting || QUIT_REQUESTED.load(Ordering::Relaxed) {
+            return;
+        }
+        if !self.settings.close_to_tray || !self.tray_usable() {
+            self.quitting = true;
+            return;
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        if self.settings.tray_hint_shown {
+            self.hide_window(ctx);
+        } else {
+            // First time: explain, and let the user pick.
+            self.dialog = Some(Dialog::CloseToTray);
+        }
     }
 
     // ---------- notifications ----------
@@ -963,11 +1082,22 @@ pub fn fmt_duration(d: Duration) -> String {
 }
 
 impl eframe::App for App {
+    /// Runs before every frame and, while the window is hidden in the tray, whenever something requests a
+    /// repaint: backend events, tray clicks and the single-instance "show" all arrive here.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_events(ctx);
+        self.periodic(ctx);
+        self.handle_commands(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.apply_theme(&ctx);
-        self.handle_events(&ctx);
-        self.periodic(&ctx);
+        if self.hide_after_first_frame && ctx.cumulative_frame_nr() >= 1 {
+            self.hide_after_first_frame = false;
+            self.hide_window(&ctx);
+        }
+        self.handle_close(&ctx);
         self.shortcuts(&ctx);
 
         egui::Panel::top("top").show(ui, |ui| {

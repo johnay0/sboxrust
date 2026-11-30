@@ -37,6 +37,9 @@ a patched or forked core, so you can update sing-box on its own from inside the 
 - Profile tools: edit, duplicate, copy share link, QR code, copy JSON, move between groups.
 - **Core manager**: download the pinned or the latest sing-box release from inside the app.
 - A headless CLI (`sbox`) that uses the same engine and data folder.
+- **System tray** icon showing whether you're connected and to which profile, with Show, Connect/Disconnect
+  and Quit. Closing the window keeps sboxrust running in the tray, so the connection stays up. Start minimized
+  is optional, and launching sboxrust again brings the running window back.
 
 ### Supported share links
 
@@ -82,6 +85,18 @@ TUN needs elevated privileges. sboxrust itself always runs as your user; only th
 | Linux | `pkexec setcap cap_net_admin,cap_net_raw,cap_net_bind_service+ep <core>`. You enter your password once, and again after a core update. Manual equivalent: `sudo setcap cap_net_admin,cap_net_raw,cap_net_bind_service+ep $(which sing-box)` |
 | macOS | Copies the core into the data folder and makes it setuid root after an administrator prompt. |
 | Windows | Restarts sboxrust as Administrator (UAC prompt). |
+
+## Tray
+
+The window's close button hides sboxrust to the system tray. Use **Quit** in the tray menu to exit. The first time
+you close the window, sboxrust asks which behaviour you want; change it later under Settings → Application.
+
+- **Windows, macOS, KDE, XFCE, Cinnamon, MATE, Budgie, Sway/waybar and other StatusNotifierItem trays** work as
+  is. On **GNOME**, the tray needs the *AppIndicator and KStatusNotifierItem Support* extension. Without a tray,
+  closing the window quits.
+- On Linux the window runs through X11 (XWayland on Wayland desktops), because native Wayland doesn't let an app
+  hide its window and show it again. Set `SBOXRUST_WAYLAND=1` for native Wayland; closing the window then quits.
+- `sboxrust --minimized` (or Settings → *Start minimized to the tray*) starts straight into the tray.
 
 ## Data folder
 

@@ -248,7 +248,18 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             });
             ui.end_row();
             ui.label("On start");
-            ui.checkbox(&mut app.settings.connect_on_start, "Connect automatically");
+            ui.vertical(|ui| {
+                ui.checkbox(&mut app.settings.connect_on_start, "Connect automatically");
+                ui.checkbox(&mut app.settings.start_minimized, "Start minimized to the tray");
+            });
+            ui.end_row();
+            ui.label("Close button");
+            ui.vertical(|ui| {
+                ui.checkbox(&mut app.settings.close_to_tray, "Minimize to the tray instead of quitting");
+                if !app.tray_usable() {
+                    ui.weak("No system tray is available here, so closing the window quits.");
+                }
+            });
             ui.end_row();
             ui.label("Data folder");
             ui.horizontal(|ui| {
@@ -305,6 +316,8 @@ fn needs_restart(a: &Settings, b: &Settings) -> bool {
         s.theme = Theme::System;
         s.connect_on_start = false;
         s.start_minimized = false;
+        s.close_to_tray = false;
+        s.tray_hint_shown = false;
         s.test_url.clear();
         s.test_timeout_ms = 0;
         s.subscription_user_agent.clear();
@@ -326,11 +339,16 @@ fn section(ui: &mut egui::Ui, title: &str) {
 pub fn restart_elevated(ctx: &egui::Context) {
     let mut args: Vec<String> = std::env::args()
         .skip(1)
-        .filter(|a| a != "--connect")
+        .filter(|a| a != "--connect" && a != "--wait-previous")
         .collect();
+    // The new copy waits for this one to exit instead of asking it to show its window.
     args.push("--connect".into());
+    args.push("--wait-previous".into());
     match sbox_core::privilege::relaunch_elevated(&args) {
-        Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+        Ok(()) => {
+            crate::app::QUIT_REQUESTED.store(true, std::sync::atomic::Ordering::Relaxed);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close)
+        }
         Err(e) => log::error!("{e:#}"),
     }
 }
