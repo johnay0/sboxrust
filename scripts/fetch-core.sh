@@ -29,5 +29,4 @@ mkdir -p "$DEST"
 for f in "$TMP/$NAME"/sing-box* "$TMP/$NAME"/libcronet*; do
   [ -e "$f" ] && cp "$f" "$DEST/"
 done
-cp "$TMP/$NAME/LICENSE" "$DEST/LICENSE.sing-box" 2>/dev/null || true
 ls -l "$DEST"

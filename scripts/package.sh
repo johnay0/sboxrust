@@ -34,7 +34,6 @@ linux-*)
   mkdir -p "$D"
   cp "$BIN/sboxrust" "$BIN/sbox" "$D/"
   "$ROOT/scripts/fetch-core.sh" "$PLATFORM" "$D"
-  cp "$ROOT/LICENSE" "$ROOT/README.md" "$D/"
   cp "$ROOT/packaging/linux/sboxrust.desktop" "$D/"
   cp "$ROOT/assets/icon.png" "$D/sboxrust.png"
   tar -C "$STAGE" -czf "$OUT/$NAME.tar.gz" "$NAME"
@@ -42,14 +41,13 @@ linux-*)
   # .deb
   P="$STAGE/deb"
   mkdir -p "$P/DEBIAN" "$P/usr/lib/sboxrust" "$P/usr/bin" "$P/usr/share/applications" \
-    "$P/usr/share/icons/hicolor/512x512/apps" "$P/usr/share/doc/sboxrust"
+    "$P/usr/share/icons/hicolor/512x512/apps"
   cp "$D/sboxrust" "$D/sbox" "$D"/sing-box "$P/usr/lib/sboxrust/"
   cp "$D"/libcronet* "$P/usr/lib/sboxrust/" 2>/dev/null || true
   ln -s ../lib/sboxrust/sboxrust "$P/usr/bin/sboxrust"
   ln -s ../lib/sboxrust/sbox "$P/usr/bin/sbox"
   cp "$ROOT/packaging/linux/sboxrust.desktop" "$P/usr/share/applications/"
   cp "$ROOT/assets/icon.png" "$P/usr/share/icons/hicolor/512x512/apps/sboxrust.png"
-  cp "$ROOT/LICENSE" "$P/usr/share/doc/sboxrust/copyright"
   SIZE=$(du -sk "$P/usr" | cut -f1)
   cat > "$P/DEBIAN/control" <<EOF
 Package: sboxrust
@@ -75,7 +73,6 @@ windows-*)
   mkdir -p "$D"
   cp "$BIN/sboxrust.exe" "$BIN/sbox.exe" "$D/"
   "$ROOT/scripts/fetch-core.sh" "$PLATFORM" "$D"
-  cp "$ROOT/LICENSE" "$ROOT/README.md" "$D/"
   zipdir "$STAGE" "$NAME" "$OUT/$NAME.zip"
   ;;
 darwin-*)
@@ -83,13 +80,11 @@ darwin-*)
   mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
   cp "$BIN/sboxrust" "$BIN/sbox" "$APP/Contents/MacOS/"
   "$ROOT/scripts/fetch-core.sh" "$PLATFORM" "$APP/Contents/MacOS"
-  mv "$APP/Contents/MacOS/LICENSE.sing-box" "$APP/Contents/Resources/" 2>/dev/null || true
   cp "$ROOT/assets/icon.icns" "$APP/Contents/Resources/icon.icns"
   sed "s/@VERSION@/$VERSION/g" "$ROOT/packaging/macos/Info.plist" > "$APP/Contents/Info.plist"
   # Ad-hoc signature (no Apple developer ID): required for arm64, lets Gatekeeper offer "Open anyway".
   codesign --force --deep --sign - "$APP" || true
   ln -s /Applications "$STAGE/dmg/Applications"
-  cp "$ROOT/LICENSE" "$STAGE/dmg/LICENSE.txt"
   hdiutil create -volname "sboxrust" -srcfolder "$STAGE/dmg" -ov -format UDZO "$OUT/$NAME.dmg"
   ;;
 *)
