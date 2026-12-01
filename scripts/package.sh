@@ -85,7 +85,13 @@ darwin-*)
   # Ad-hoc signature (no Apple developer ID): required for arm64, lets Gatekeeper offer "Open anyway".
   codesign --force --deep --sign - "$APP" || true
   ln -s /Applications "$STAGE/dmg/Applications"
-  hdiutil create -volname "sboxrust" -srcfolder "$STAGE/dmg" -ov -format UDZO "$OUT/$NAME.dmg"
+  # hdiutil sometimes under-sizes the image ("No space left on device"): give an explicit size, and retry.
+  SIZE_MB=$(( $(du -sm "$STAGE/dmg" | cut -f1) + 40 ))
+  for attempt in 1 2 3; do
+    hdiutil create -volname "sboxrust" -srcfolder "$STAGE/dmg" -size "${SIZE_MB}m" -ov -format UDZO "$OUT/$NAME.dmg" && break
+    [ "$attempt" = 3 ] && exit 1
+    sleep 5
+  done
   ;;
 *)
   echo "unknown platform $PLATFORM" >&2
