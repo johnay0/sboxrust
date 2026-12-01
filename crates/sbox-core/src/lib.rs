@@ -13,6 +13,7 @@ pub mod model;
 pub mod paths;
 pub mod privilege;
 pub mod process;
+pub mod selfupdate;
 pub mod session;
 pub mod settings;
 pub mod sub;

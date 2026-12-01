@@ -181,7 +181,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             ui.label("sing-box");
             ui.vertical(|ui| {
                 match &app.core_version {
-                    Some(Ok(v)) => ui.label(v),
+                    Some(Ok(v)) => ui.label(format!("{}  ({}, {})", v.version, v.origin.label(), v.path.display())),
                     Some(Err(e)) => ui.colored_label(egui::Color32::from_rgb(229, 115, 115), e),
                     None => ui.spinner(),
                 };
@@ -253,7 +253,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 ui.checkbox(&mut app.settings.start_minimized, "Start minimized to the tray");
             });
             ui.end_row();
-            ui.label("Close button");
+            ui.label("Updates");
+            ui.checkbox(&mut app.settings.check_updates, "Check for sboxrust and sing-box updates (at start and daily)");
+            ui.end_row();
+                        ui.label("Close button");
             ui.vertical(|ui| {
                 ui.checkbox(&mut app.settings.close_to_tray, "Minimize to the tray instead of quitting");
                 if !app.tray_usable() {
@@ -318,6 +321,7 @@ fn needs_restart(a: &Settings, b: &Settings) -> bool {
         s.start_minimized = false;
         s.close_to_tray = false;
         s.tray_hint_shown = false;
+        s.check_updates = false;
         s.test_url.clear();
         s.test_timeout_ms = 0;
         s.subscription_user_agent.clear();

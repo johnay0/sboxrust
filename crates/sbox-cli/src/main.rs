@@ -69,6 +69,11 @@ enum Cmd {
     },
     /// Grant the core the privileges TUN mode needs
     Grant,
+    /// Check for newer sboxrust and sing-box releases; `--apply` installs a newer sboxrust
+    Upgrade {
+        #[arg(long)]
+        apply: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -374,6 +379,28 @@ fn main() -> Result<()> {
                 println!("installed {}", p.display());
             }
         },
+        Cmd::Upgrade { apply } => {
+            match session::locate_core(&settings, &data_dir)
+                .and_then(|c| sbox_core::process::version(&c))
+            {
+                Ok(v) => println!("sing-box in use: {v}"),
+                Err(e) => println!("sing-box in use: none ({e})"),
+            }
+            let latest = download::latest_core_version(None)?;
+            println!("sing-box latest:  {latest}");
+            println!("sboxrust:         {}", sbox_core::selfupdate::CURRENT);
+            match sbox_core::selfupdate::check(None)? {
+                None => println!("sboxrust is up to date"),
+                Some(r) => {
+                    println!("sboxrust {} is available: {}", r.version, r.url);
+                    if apply {
+                        let bytes = sbox_core::selfupdate::download(&r, None)?;
+                        sbox_core::selfupdate::install(&r, &bytes)?;
+                        println!("installed sboxrust {}", r.version);
+                    }
+                }
+            }
+        }
         Cmd::Grant => {
             let core = session::locate_core(&settings, &data_dir)?;
             eprintln!("{}", sbox_core::privilege::grant_description());

@@ -36,6 +36,12 @@ a patched or forked core, so you can update sing-box on its own from inside the 
 - **Live connections** view (with close), traffic speed and totals, and a log viewer.
 - Profile tools: edit, duplicate, copy share link, QR code, copy JSON, move between groups.
 - **Core manager**: download the pinned or the latest sing-box release from inside the app.
+- **Version and update checker** in the status bar: shows the sing-box core in use (bundled, downloaded or
+  custom) and offers one-click updates when a newer sing-box or sboxrust release is out.
+  - Every sboxrust update is verified against the release's SHA-256 checksums before it's installed, and the app
+    restarts by itself.
+  - How it installs depends on how you installed sboxrust: `.tar.gz`/`.zip`/portable folders are updated in
+    place, `.deb` installs go through `pkexec dpkg -i`, and the macOS app bundle is swapped.
 - A headless CLI (`sbox`) that uses the same engine and data folder.
 - **System tray** icon showing whether you're connected and to which profile, with Show, Connect/Disconnect
   and Quit. Closing the window keeps sboxrust running in the tray, so the connection stays up. Start minimized
@@ -127,6 +133,7 @@ sbox run 'hy2://…' --tun                # run a link directly, with TUN
 sbox gen 3                              # print the generated sing-box config
 sbox core install latest                # download sing-box
 sbox grant                              # give the core TUN privileges
+sbox upgrade                            # check for sboxrust / sing-box updates (--apply to install sboxrust)
 ```
 
 ## Building

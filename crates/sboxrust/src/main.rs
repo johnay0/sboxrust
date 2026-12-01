@@ -48,6 +48,8 @@ fn main() -> eframe::Result {
         Err(instance::AlreadyRunning) => return Ok(()),
     };
 
+    // Leftovers of a previous self-update (renamed executables on Windows).
+    sbox_core::selfupdate::cleanup();
     let settings = sbox_core::settings::Settings::load(&data_dir);
     let (force_x11, can_hide) = window_backend();
     let hidden = (minimized || settings.start_minimized) && can_hide;

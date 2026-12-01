@@ -57,6 +57,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         }
         Dialog::Privileges => privileges(app, ctx),
         Dialog::CloseToTray => close_to_tray(app, ctx),
+        Dialog::ConfirmAppUpdate(r) => confirm_app_update(app, ctx, r.clone()),
         Dialog::Qr {
             title,
             link,
@@ -367,6 +368,38 @@ fn parse_edit(json: &str, extra: &str) -> Result<(Value, Vec<Value>), String> {
         serde_json::from_str(extra).map_err(|e| format!("Helper outbounds: {e}"))?
     };
     Ok((v, extra_v))
+}
+
+fn confirm_app_update(
+    app: &mut App,
+    ctx: &egui::Context,
+    release: sbox_core::selfupdate::Release,
+) -> Outcome {
+    modal(ctx, "appupdate", 420.0, |ui| {
+        ui.heading(format!("Update sboxrust to {}?", release.version));
+        ui.label(format!(
+            "sboxrust {} will download the new version, verify it, install it and restart.",
+            sbox_core::selfupdate::CURRENT
+        ));
+        if app.status != crate::app::Status::Stopped {
+            ui.label("The connection is stopped for a moment and comes back after the restart.");
+        }
+        if cfg!(target_os = "linux") {
+            ui.weak(
+                "If TUN mode was granted privileges, you will be asked again after the update.",
+            );
+        }
+        ui.hyperlink_to("What's new", &release.url);
+        let (ok, cancel) = buttons(ui, "Update and restart", true);
+        if ok {
+            app.update_app(release.clone());
+            Outcome::Close
+        } else if cancel {
+            Outcome::Close
+        } else {
+            Outcome::Keep
+        }
+    })
 }
 
 fn close_to_tray(app: &mut App, ctx: &egui::Context) -> Outcome {

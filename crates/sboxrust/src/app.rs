@@ -12,7 +12,7 @@ use sbox_core::model::{DEFAULT_GROUP, Store};
 use sbox_core::settings::{Settings, Theme};
 use sbox_core::util::{human_bytes, now_secs};
 
-use crate::backend::{Backend, ConnectError, Event};
+use crate::backend::{Backend, ConnectError, CoreInfo, Event};
 use crate::tray::{Tray, TrayCmd, TrayState};
 use crate::views;
 
@@ -72,6 +72,7 @@ pub enum Dialog {
     },
     Privileges,
     CloseToTray,
+    ConfirmAppUpdate(sbox_core::selfupdate::Release),
     Qr {
         title: String,
         link: String,
@@ -127,7 +128,15 @@ pub struct App {
     pub testing: HashSet<u64>,
     pub latency_err: std::collections::HashMap<u64, String>,
     pub updating_groups: HashSet<u64>,
-    pub core_version: Option<Result<String, String>>,
+    pub core_version: Option<Result<CoreInfo, String>>,
+    /// Newest stable sing-box release, from the last check.
+    pub latest_core: Option<Result<String, String>>,
+    pub checking_latest: bool,
+    last_latest_check: Option<Instant>,
+    /// Result of the last sboxrust update check: `Ok(None)` = up to date.
+    pub app_update: Option<Result<Option<sbox_core::selfupdate::Release>, String>>,
+    pub checking_app: bool,
+    pub updating_app: bool,
     pub core_busy: bool,
     pub rule_sets_busy: bool,
     rule_set_attempted: bool,
@@ -215,6 +224,12 @@ impl App {
             latency_err: Default::default(),
             updating_groups: HashSet::new(),
             core_version: None,
+            latest_core: None,
+            checking_latest: false,
+            last_latest_check: None,
+            app_update: None,
+            checking_app: false,
+            updating_app: false,
             core_busy: false,
             rule_sets_busy: false,
             rule_set_attempted: false,
@@ -310,6 +325,44 @@ impl App {
             // First time: explain, and let the user pick.
             self.dialog = Some(Dialog::CloseToTray);
         }
+    }
+
+    // ---------- sing-box core version ----------
+
+    /// Checks GitHub for newer sing-box and sboxrust releases.
+    pub fn check_latest_core(&mut self) {
+        self.checking_latest = true;
+        self.checking_app = true;
+        self.last_latest_check = Some(Instant::now());
+        self.backend.check_latest_core(self.mixed_proxy_url());
+        self.backend.check_app_update(self.mixed_proxy_url());
+    }
+
+    pub fn update_app(&mut self, release: sbox_core::selfupdate::Release) {
+        if self.updating_app {
+            return;
+        }
+        self.updating_app = true;
+        let proxy = self.mixed_proxy_url();
+        self.backend.update_app(release, proxy);
+    }
+
+    /// The newer release to offer, if the latest known release is newer than the core in use.
+    pub fn core_update(&self) -> Option<&str> {
+        let current = self.core_version.as_ref()?.as_ref().ok()?;
+        let latest = self.latest_core.as_ref()?.as_ref().ok()?;
+        (sbox_core::download::compare_versions(latest, &current.version)
+            == std::cmp::Ordering::Greater)
+            .then_some(latest.as_str())
+    }
+
+    /// Downloads `version` into the data folder; it is used from the next connection on.
+    pub fn install_core(&mut self, version: Option<String>) {
+        if self.status != Status::Stopped || self.core_busy {
+            return;
+        }
+        self.core_busy = true;
+        self.backend.install_core(version, None);
     }
 
     // ---------- notifications ----------
@@ -689,6 +742,36 @@ impl App {
                     }
                 }
                 Event::CoreVersion(r) => self.core_version = Some(r),
+                Event::LatestCore(r) => {
+                    self.checking_latest = false;
+                    self.latest_core = Some(r);
+                }
+                Event::AppUpdate(r) => {
+                    self.checking_app = false;
+                    self.app_update = Some(r);
+                }
+                Event::AppUpdated(r) => {
+                    self.updating_app = false;
+                    match r {
+                        Ok(relaunch) => {
+                            // Start the new version (it waits for this one to exit), reconnecting if we were.
+                            let mut args = vec!["--wait-previous"];
+                            if self.status == Status::Running {
+                                args.push("--connect");
+                            }
+                            match relaunch.spawn(&args) {
+                                Ok(()) => self.quit(ctx),
+                                Err(e) => self.error(format!(
+                                    "Updated, but restarting failed: {e:#}. Start sboxrust again."
+                                )),
+                            }
+                        }
+                        Err(e) => {
+                            self.status = Status::Stopped;
+                            self.error(format!("Update failed: {e}"));
+                        }
+                    }
+                }
                 Event::RuleSetsDownloaded { errors, reconnect } => {
                     self.rule_sets_busy = false;
                     for e in &errors {
@@ -734,6 +817,14 @@ impl App {
                 self.last_conn_poll = Instant::now();
                 self.backend.poll_connections();
             }
+        }
+        if self.settings.check_updates
+            && !self.checking_latest
+            && self
+                .last_latest_check
+                .is_none_or(|t| t.elapsed() > Duration::from_secs(24 * 3600))
+        {
+            self.check_latest_core();
         }
         if self.last_auto_update_check.elapsed() > Duration::from_secs(60) {
             self.last_auto_update_check = Instant::now();
@@ -1102,6 +1193,9 @@ impl eframe::App for App {
 
         egui::Panel::top("top").show(ui, |ui| {
             self.top_bar(ui);
+        });
+        egui::Panel::bottom("statusbar").show(ui, |ui| {
+            views::statusbar::show(self, ui);
         });
         egui::Panel::left("groups")
             .resizable(true)

@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- Status bar on the main window showing the sing-box core version in use and where it comes from (bundled,
+  downloaded, custom path, PATH).
+- Checks for newer sing-box and sboxrust releases at start and daily (Settings → Application → Updates), with
+  "Check now".
+- One-click sing-box core update.
+- Built-in sboxrust updater: downloads the release for this platform and install type, verifies it against
+  `SHA256SUMS.txt`, installs it, and restarts (reconnecting if you were connected).
+- A newer bundled core (after an app update) now replaces an older downloaded one.
+- `sbox upgrade [--apply]`.
+- Release packages no longer contain LICENSE/README files.
+
 ## 0.2.0
 
 - System tray icon: shows whether you're connected and to which profile, with Show sboxrust,

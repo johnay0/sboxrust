@@ -134,6 +134,8 @@ pub struct Settings {
     pub close_to_tray: bool,
     /// The first-close explanation was shown.
     pub tray_hint_shown: bool,
+    /// Check GitHub for newer sboxrust and sing-box releases (at start and daily).
+    pub check_updates: bool,
     pub connect_on_start: bool,
     pub last_group: u64,
 }
@@ -177,6 +179,7 @@ impl Default for Settings {
             start_minimized: false,
             close_to_tray: true,
             tray_hint_shown: false,
+            check_updates: true,
             connect_on_start: false,
             last_group: crate::model::DEFAULT_GROUP,
         }

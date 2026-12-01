@@ -30,7 +30,13 @@ pub enum Event {
     },
     Connections(Connections),
     CoreInstalled(Result<PathBuf, String>),
-    CoreVersion(Result<String, String>),
+    CoreVersion(Result<CoreInfo, String>),
+    /// The newest stable sing-box release on GitHub.
+    LatestCore(Result<String, String>),
+    /// A newer sboxrust release, if any.
+    AppUpdate(Result<Option<sbox_core::selfupdate::Release>, String>),
+    /// The new sboxrust version is installed; start it and exit.
+    AppUpdated(Result<sbox_core::selfupdate::Relaunch, String>),
     RuleSetsDownloaded {
         errors: Vec<String>,
         reconnect: bool,
@@ -38,6 +44,37 @@ pub enum Event {
     Granted(Result<(), String>),
     Notice(String),
     Error(String),
+}
+
+/// The sing-box binary sboxrust will run.
+#[derive(Clone)]
+pub struct CoreInfo {
+    pub version: String,
+    pub path: PathBuf,
+    pub origin: CoreOrigin,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CoreOrigin {
+    /// Shipped next to sboxrust in the release package.
+    Bundled,
+    /// Downloaded by sboxrust into the data folder.
+    Downloaded,
+    /// Set in Settings → Core.
+    Custom,
+    /// Found on PATH.
+    System,
+}
+
+impl CoreOrigin {
+    pub fn label(self) -> &'static str {
+        match self {
+            CoreOrigin::Bundled => "bundled",
+            CoreOrigin::Downloaded => "downloaded",
+            CoreOrigin::Custom => "custom path",
+            CoreOrigin::System => "from PATH",
+        }
+    }
 }
 
 pub struct ConnectedInfo {
@@ -362,13 +399,106 @@ impl Backend {
 
     pub fn query_core_version(&self, settings: &Settings) {
         let core = session::locate_core(settings, &self.data_dir);
+        let custom = !settings.core_path.trim().is_empty();
+        let managed = sbox_core::paths::managed_core(&self.data_dir);
+        let exe_dir = sbox_core::paths::exe_dir();
         self.spawn(move |tx| {
             let r = core
-                .and_then(|c| {
-                    sbox_core::process::version(&c).map(|v| format!("{v}  ({})", c.display()))
+                .and_then(|path| {
+                    let mut path = path;
+                    let mut version = sbox_core::process::version(&path)?;
+                    if !custom
+                        && path == managed
+                        && let Some(bundled) = bundled_core(exe_dir.as_deref())
+                        && let Ok(bv) = sbox_core::process::version(&bundled)
+                        && sbox_core::download::compare_versions(&bv, &version)
+                            == std::cmp::Ordering::Greater
+                    {
+                        // The app was updated with a newer core than the one downloaded earlier: use it.
+                        if let Some(dir) = managed.parent() {
+                            let _ = std::fs::remove_dir_all(dir);
+                        }
+                        path = bundled;
+                        version = bv;
+                    }
+                    let origin = if custom {
+                        CoreOrigin::Custom
+                    } else if path == managed {
+                        CoreOrigin::Downloaded
+                    } else if exe_dir.as_ref().is_some_and(|d| {
+                        // The places `paths::find_core` looks next to the executable.
+                        let parent = path.parent().and_then(|p| p.canonicalize().ok());
+                        [d.clone(), d.join("core"), d.join("../Resources")]
+                            .iter()
+                            .filter_map(|c| c.canonicalize().ok())
+                            .any(|c| Some(c) == parent)
+                    }) {
+                        CoreOrigin::Bundled
+                    } else {
+                        CoreOrigin::System
+                    };
+                    Ok(CoreInfo {
+                        version,
+                        path,
+                        origin,
+                    })
                 })
                 .map_err(|e| e.to_string());
             let _ = tx.send(Event::CoreVersion(r));
+        });
+    }
+
+    pub fn check_app_update(&self, proxy: Option<String>) {
+        self.spawn(move |tx| {
+            let r = sbox_core::selfupdate::check(proxy.as_deref())
+                .or_else(|e| {
+                    if proxy.is_some() {
+                        sbox_core::selfupdate::check(None)
+                    } else {
+                        Err(e)
+                    }
+                })
+                .map_err(|e| e.to_string().lines().next().unwrap_or("failed").to_owned());
+            let _ = tx.send(Event::AppUpdate(r));
+        });
+    }
+
+    /// Downloads and verifies the update (through the proxy while connected), then stops the core and installs.
+    pub fn update_app(&mut self, release: sbox_core::selfupdate::Release, proxy: Option<String>) {
+        self.stop_traffic();
+        let slot = self.session.clone();
+        self.spawn(move |tx| {
+            let r = (|| {
+                let _ = tx.send(Event::Notice(format!(
+                    "Downloading sboxrust {}…",
+                    release.version
+                )));
+                let bytes = sbox_core::selfupdate::download(&release, proxy.as_deref())
+                    .or_else(|_| sbox_core::selfupdate::download(&release, None))?;
+                // The core's files may be replaced: stop it (this also clears the system proxy).
+                if let Some(s) = slot.lock().unwrap().take() {
+                    s.stop();
+                }
+                sbox_core::selfupdate::install(&release, &bytes)
+            })()
+            .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Event::AppUpdated(r));
+        });
+    }
+
+    pub fn check_latest_core(&self, proxy: Option<String>) {
+        self.spawn(move |tx| {
+            let r = download::latest_core_version(proxy.as_deref())
+                .or_else(|e| {
+                    // Through the proxy failed (or no proxy): try directly once.
+                    if proxy.is_some() {
+                        download::latest_core_version(None)
+                    } else {
+                        Err(e)
+                    }
+                })
+                .map_err(|e| e.to_string().lines().next().unwrap_or("failed").to_owned());
+            let _ = tx.send(Event::LatestCore(r));
         });
     }
 
@@ -418,6 +548,18 @@ impl Backend {
             let _ = tx.send(Event::Granted(r));
         });
     }
+}
+
+/// The core shipped next to the executable, if any.
+fn bundled_core(exe_dir: Option<&std::path::Path>) -> Option<PathBuf> {
+    let d = exe_dir?;
+    [
+        d.join(sbox_core::paths::CORE_NAME),
+        d.join("core").join(sbox_core::paths::CORE_NAME),
+        d.join("../Resources").join(sbox_core::paths::CORE_NAME),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())
 }
 
 fn short_err(e: &anyhow::Error) -> String {

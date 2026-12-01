@@ -150,3 +150,59 @@ pub fn install_core(version: &str, dest_dir: &Path, proxy: Option<&str>) -> Resu
     }
     Ok(dest_dir.join(crate::paths::CORE_NAME))
 }
+
+/// Compares sing-box versions such as `1.14.6`, `v1.15.0-alpha.15`, `1.13.0-rc.1`. A pre-release sorts
+/// before its release; pre-release tags compare by their numbers (`alpha.9 < alpha.10 < beta.1 < rc.1`).
+pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
+    fn parse(v: &str) -> (Vec<u64>, Option<(u8, Vec<u64>)>) {
+        let v = v.trim().trim_start_matches('v');
+        let (main, pre) = match v.split_once('-') {
+            Some((m, p)) => (m, Some(p)),
+            None => (v, None),
+        };
+        let nums = |s: &str| -> Vec<u64> {
+            s.split(|c: char| !c.is_ascii_digit())
+                .filter(|p| !p.is_empty())
+                .filter_map(|p| p.parse().ok())
+                .collect()
+        };
+        let pre = pre.map(|p| {
+            let rank = if p.starts_with("alpha") {
+                0
+            } else if p.starts_with("beta") {
+                1
+            } else if p.starts_with("rc") {
+                2
+            } else {
+                3
+            };
+            (rank, nums(p))
+        });
+        (nums(main), pre)
+    }
+    let (am, ap) = parse(a);
+    let (bm, bp) = parse(b);
+    am.cmp(&bm).then_with(|| match (ap, bp) {
+        (None, None) => std::cmp::Ordering::Equal,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (Some(x), Some(y)) => x.cmp(&y),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compare_versions;
+    use std::cmp::Ordering::*;
+
+    #[test]
+    fn versions() {
+        assert_eq!(compare_versions("1.14.6", "1.14.6"), Equal);
+        assert_eq!(compare_versions("1.14.6", "v1.14.7"), Less);
+        assert_eq!(compare_versions("1.14.10", "1.14.9"), Greater);
+        assert_eq!(compare_versions("1.15.0-alpha.15", "1.14.6"), Greater);
+        assert_eq!(compare_versions("1.15.0-alpha.15", "1.15.0"), Less);
+        assert_eq!(compare_versions("1.15.0-alpha.9", "1.15.0-alpha.10"), Less);
+        assert_eq!(compare_versions("1.15.0-rc.1", "1.15.0-beta.3"), Greater);
+    }
+}
