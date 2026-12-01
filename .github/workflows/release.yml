@@ -69,20 +69,34 @@ jobs:
           merge-multiple: true
       - name: Checksums
         run: cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
-      - name: Release notes
+      - name: Release notes (from CHANGELOG.md)
         run: |
+          version=${GITHUB_REF_NAME#v}
           core=$(tr -d '[:space:]' < crates/sbox-core/SING_BOX_VERSION)
-          cat > notes.md <<EOF
-          Bundled core: [sing-box ${core}](https://github.com/SagerNet/sing-box/releases/tag/v${core}) (official, unmodified).
-
-          | System | File |
-          |---|---|
-          | Linux x86_64 / arm64 | \`.deb\` or \`.tar.gz\` |
-          | Windows x64 / ARM64 | \`.zip\` |
-          | macOS Apple Silicon / Intel | \`.dmg\` (not notarized: right-click → Open the first time) |
-          EOF
+          # The "## <version>" section, up to the next "## " heading.
+          awk -v v="## $version" '$0 == v {f=1; next} /^## / && f {exit} f' CHANGELOG.md > changes.md
+          if ! grep -q '[^[:space:]]' changes.md; then
+            echo "::error::CHANGELOG.md has no '## $version' section; add release notes before tagging"
+            exit 1
+          fi
+          {
+            echo "## What's new"
+            cat changes.md
+            echo
+            echo "## Downloads"
+            echo
+            echo "Bundled core: [sing-box ${core}](https://github.com/SagerNet/sing-box/releases/tag/v${core}) (official, unmodified)."
+            echo
+            echo "| System | File |"
+            echo "|---|---|"
+            echo "| Linux x86_64 / arm64 | \`.deb\` or \`.tar.gz\` |"
+            echo "| Windows x64 / ARM64 | \`.zip\` |"
+            echo "| macOS Apple Silicon / Intel | \`.dmg\` (not notarized: right-click → Open the first time) |"
+            echo
+            echo "sboxrust 0.2.1 and later can update themselves from the status bar; files are verified against \`SHA256SUMS.txt\`."
+          } > notes.md
+          cat notes.md
       - uses: softprops/action-gh-release@v2
         with:
           files: dist/*
           body_path: notes.md
-          generate_release_notes: true

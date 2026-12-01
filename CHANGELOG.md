@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.1
 
 - Status bar on the main window showing the sing-box core version in use and where it comes from (bundled,
   downloaded, custom path, PATH).
