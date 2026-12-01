@@ -29,7 +29,8 @@ pub enum Event {
         result: Result<SubResult, String>,
     },
     Connections(Connections),
-    CoreInstalled(Result<PathBuf, String>),
+    /// `Ok(None)`: nothing to install, the core in use is already the newest.
+    CoreInstalled(Result<Option<PathBuf>, String>),
     CoreVersion(Result<CoreInfo, String>),
     /// The newest stable sing-box release on GitHub.
     LatestCore(Result<String, String>),
@@ -54,28 +55,7 @@ pub struct CoreInfo {
     pub origin: CoreOrigin,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum CoreOrigin {
-    /// Shipped next to sboxrust in the release package.
-    Bundled,
-    /// Downloaded by sboxrust into the data folder.
-    Downloaded,
-    /// Set in Settings → Core.
-    Custom,
-    /// Found on PATH.
-    System,
-}
-
-impl CoreOrigin {
-    pub fn label(self) -> &'static str {
-        match self {
-            CoreOrigin::Bundled => "bundled",
-            CoreOrigin::Downloaded => "downloaded",
-            CoreOrigin::Custom => "custom path",
-            CoreOrigin::System => "from PATH",
-        }
-    }
-}
+pub use sbox_core::paths::CoreOrigin;
 
 pub struct ConnectedInfo {
     pub included: Vec<u64>,
@@ -379,64 +359,47 @@ impl Backend {
         }
     }
 
-    pub fn install_core(&self, version: Option<String>, proxy: Option<String>) {
-        let dir = sbox_core::paths::managed_core(&self.data_dir)
-            .parent()
-            .map(PathBuf::from)
-            .unwrap_or_default();
+    /// Installs sing-box `version` (`None` = the latest release) into `target`, which replaces the core in use
+    /// (see `paths::core_update_target`).
+    pub fn install_core(
+        &self,
+        version: Option<String>,
+        target: sbox_core::paths::CoreTarget,
+        proxy: Option<String>,
+    ) {
+        use sbox_core::paths::CoreTarget;
         self.spawn(move |tx| {
             let r = (|| {
                 let v = match version {
                     Some(v) => v,
-                    None => download::latest_core_version(proxy.as_deref())?,
+                    None => download::latest_core_version(proxy.as_deref())
+                        .or_else(|_| download::latest_core_version(None))?,
                 };
                 let _ = tx.send(Event::Notice(format!("Downloading sing-box {v}…")));
-                download::install_core(&v, &dir, proxy.as_deref())
+                let path = match &target {
+                    CoreTarget::Dir(dir) => download::install_core(&v, dir, proxy.as_deref())
+                        .or_else(|_| download::install_core(&v, dir, None))?,
+                    CoreTarget::Privileged(dir) => {
+                        download::install_core_privileged(&v, dir, proxy.as_deref())?
+                    }
+                };
+                Ok(Some(path))
             })();
-            let _ = tx.send(Event::CoreInstalled(r.map_err(|e| format!("{e:#}"))));
+            let _ = tx.send(Event::CoreInstalled(
+                r.map_err(|e: anyhow::Error| format!("{e:#}")),
+            ));
         });
     }
 
     pub fn query_core_version(&self, settings: &Settings) {
         let core = session::locate_core(settings, &self.data_dir);
-        let custom = !settings.core_path.trim().is_empty();
-        let managed = sbox_core::paths::managed_core(&self.data_dir);
-        let exe_dir = sbox_core::paths::exe_dir();
+        let configured = settings.core_path.clone();
+        let data_dir = self.data_dir.clone();
         self.spawn(move |tx| {
             let r = core
                 .and_then(|path| {
-                    let mut path = path;
-                    let mut version = sbox_core::process::version(&path)?;
-                    if !custom
-                        && path == managed
-                        && let Some(bundled) = bundled_core(exe_dir.as_deref())
-                        && let Ok(bv) = sbox_core::process::version(&bundled)
-                        && sbox_core::download::compare_versions(&bv, &version)
-                            == std::cmp::Ordering::Greater
-                    {
-                        // The app was updated with a newer core than the one downloaded earlier: use it.
-                        if let Some(dir) = managed.parent() {
-                            let _ = std::fs::remove_dir_all(dir);
-                        }
-                        path = bundled;
-                        version = bv;
-                    }
-                    let origin = if custom {
-                        CoreOrigin::Custom
-                    } else if path == managed {
-                        CoreOrigin::Downloaded
-                    } else if exe_dir.as_ref().is_some_and(|d| {
-                        // The places `paths::find_core` looks next to the executable.
-                        let parent = path.parent().and_then(|p| p.canonicalize().ok());
-                        [d.clone(), d.join("core"), d.join("../Resources")]
-                            .iter()
-                            .filter_map(|c| c.canonicalize().ok())
-                            .any(|c| Some(c) == parent)
-                    }) {
-                        CoreOrigin::Bundled
-                    } else {
-                        CoreOrigin::System
-                    };
+                    let version = sbox_core::process::version(&path)?;
+                    let origin = sbox_core::paths::core_origin(&path, &configured, &data_dir);
                     Ok(CoreInfo {
                         version,
                         path,
@@ -548,18 +511,6 @@ impl Backend {
             let _ = tx.send(Event::Granted(r));
         });
     }
-}
-
-/// The core shipped next to the executable, if any.
-fn bundled_core(exe_dir: Option<&std::path::Path>) -> Option<PathBuf> {
-    let d = exe_dir?;
-    [
-        d.join(sbox_core::paths::CORE_NAME),
-        d.join("core").join(sbox_core::paths::CORE_NAME),
-        d.join("../Resources").join(sbox_core::paths::CORE_NAME),
-    ]
-    .into_iter()
-    .find(|p| p.is_file())
 }
 
 fn short_err(e: &anyhow::Error) -> String {

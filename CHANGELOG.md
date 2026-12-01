@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.2
+
+Hotfix for the sing-box core updater:
+
+- **Updated in place:** the update replaces the core actually in use, in its own folder, instead of putting a
+  second copy in the data folder.
+  - The core bundled next to sboxrust is updated where it is; a `.deb` install's `/usr/lib/sboxrust` goes
+    through `pkexec`.
+  - The data folder is used only when there is no bundled core, or on macOS, where changing the signed app bundle
+    would break it.
+- `sbox core install` follows the same in-place rule.
+- An older downloaded core is no longer deleted automatically when the bundled one is newer (added in 0.2.1).
+
 ## 0.2.1
 
 - Status bar on the main window showing the sing-box core version in use and where it comes from (bundled,

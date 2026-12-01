@@ -151,6 +151,36 @@ pub fn install_core(version: &str, dest_dir: &Path, proxy: Option<&str>) -> Resu
     Ok(dest_dir.join(crate::paths::CORE_NAME))
 }
 
+/// Installs into a folder only root can write (a `.deb` install's `/usr/lib/sboxrust`): the core is unpacked
+/// into a temporary folder, then copied over with `pkexec install`.
+pub fn install_core_privileged(
+    version: &str,
+    dest_dir: &Path,
+    proxy: Option<&str>,
+) -> Result<PathBuf> {
+    let tmp = std::env::temp_dir().join(format!("sboxrust-core-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    install_core(version, &tmp, proxy)?;
+    let files: Vec<PathBuf> = std::fs::read_dir(&tmp)?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .collect();
+    let status = std::process::Command::new("pkexec")
+        .args(["install", "-m", "0755", "-t"])
+        .arg(dest_dir)
+        .args(&files)
+        .status()
+        .map_err(|e| anyhow!("pkexec: {e}"));
+    let _ = std::fs::remove_dir_all(&tmp);
+    if !status?.success() {
+        bail!(
+            "installing into {} failed or was cancelled",
+            dest_dir.display()
+        );
+    }
+    Ok(dest_dir.join(crate::paths::CORE_NAME))
+}
+
 /// Compares sing-box versions such as `1.14.6`, `v1.15.0-alpha.15`, `1.13.0-rc.1`. A pre-release sorts
 /// before its release; pre-release tags compare by their numbers (`alpha.9 < alpha.10 < beta.1 < rc.1`).
 pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {

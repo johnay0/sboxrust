@@ -56,3 +56,103 @@ pub fn find_core(configured: &str, data_dir: &Path) -> Option<PathBuf> {
 pub fn managed_core(data_dir: &Path) -> PathBuf {
     data_dir.join("core").join(CORE_NAME)
 }
+
+/// Where the core in use comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoreOrigin {
+    /// Shipped next to sboxrust in the release package.
+    Bundled,
+    /// Downloaded by sboxrust into the data folder.
+    Downloaded,
+    /// Set in Settings → Core.
+    Custom,
+    /// Found on PATH.
+    System,
+}
+
+impl CoreOrigin {
+    pub fn label(self) -> &'static str {
+        match self {
+            CoreOrigin::Bundled => "bundled",
+            CoreOrigin::Downloaded => "downloaded",
+            CoreOrigin::Custom => "custom path",
+            CoreOrigin::System => "from PATH",
+        }
+    }
+}
+
+/// The core shipped next to the executable (or in `../Resources` of a macOS bundle), if any.
+pub fn bundled_core() -> Option<PathBuf> {
+    let d = exe_dir()?;
+    [
+        d.join(CORE_NAME),
+        d.join("core").join(CORE_NAME),
+        d.join("../Resources").join(CORE_NAME),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())
+}
+
+pub fn core_origin(core: &Path, configured: &str, data_dir: &Path) -> CoreOrigin {
+    let same = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => a == b,
+    };
+    if !configured.trim().is_empty() {
+        CoreOrigin::Custom
+    } else if same(core, &managed_core(data_dir)) {
+        CoreOrigin::Downloaded
+    } else if bundled_core().is_some_and(|b| same(core, &b)) {
+        CoreOrigin::Bundled
+    } else {
+        CoreOrigin::System
+    }
+}
+
+/// Where a core update goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CoreTarget {
+    /// A folder sboxrust can write to.
+    Dir(PathBuf),
+    /// A folder only root can write (a `.deb` install): updated through `pkexec`.
+    Privileged(PathBuf),
+}
+
+fn writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(".sboxrust-write-test-{}", std::process::id()));
+    let ok = std::fs::write(&probe, b"").is_ok();
+    let _ = std::fs::remove_file(&probe);
+    ok
+}
+
+/// Updates replace the core in use, in its own folder. `None` for a custom core path (the user manages it).
+/// The data folder is used when there is no core yet, for a core found on PATH (a system package is not
+/// touched), and on macOS (changing files inside the signed app bundle would break it).
+pub fn core_update_target(
+    core: Option<&Path>,
+    configured: &str,
+    data_dir: &Path,
+) -> Option<CoreTarget> {
+    let managed_dir = managed_core(data_dir)
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    let Some(core) = core else {
+        return Some(CoreTarget::Dir(managed_dir));
+    };
+    match core_origin(core, configured, data_dir) {
+        CoreOrigin::Custom => None,
+        CoreOrigin::Downloaded | CoreOrigin::System => Some(CoreTarget::Dir(managed_dir)),
+        CoreOrigin::Bundled if cfg!(target_os = "macos") => Some(CoreTarget::Dir(managed_dir)),
+        CoreOrigin::Bundled => {
+            let dir = core.parent().map(Path::to_path_buf).unwrap_or_default();
+            if writable(&dir) {
+                Some(CoreTarget::Dir(dir))
+            } else if cfg!(target_os = "linux") {
+                Some(CoreTarget::Privileged(dir))
+            } else {
+                Some(CoreTarget::Dir(managed_dir))
+            }
+        }
+    }
+}

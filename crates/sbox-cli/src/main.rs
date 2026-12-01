@@ -372,10 +372,20 @@ fn main() -> Result<()> {
                     Some("latest") => download::latest_core_version(None)?,
                     Some(v) => v.trim_start_matches('v').to_owned(),
                 };
-                let dir = paths::managed_core(&data_dir);
-                let dir = dir.parent().context("core dir")?;
+                // Replace the core in use, in its own folder (see `paths::core_update_target`).
+                let in_use = session::locate_core(&settings, &data_dir).ok();
+                let target =
+                    paths::core_update_target(in_use.as_deref(), &settings.core_path, &data_dir)
+                        .context(
+                            "a custom core path is set in settings; update that core yourself",
+                        )?;
                 eprintln!("downloading sing-box {v} for {}…", download::platform()?);
-                let p = download::install_core(&v, dir, None)?;
+                let p = match target {
+                    paths::CoreTarget::Dir(dir) => download::install_core(&v, &dir, None)?,
+                    paths::CoreTarget::Privileged(dir) => {
+                        download::install_core_privileged(&v, &dir, None)?
+                    }
+                };
                 println!("installed {}", p.display());
             }
         },

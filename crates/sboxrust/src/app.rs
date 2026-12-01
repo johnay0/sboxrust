@@ -356,13 +356,23 @@ impl App {
             .then_some(latest.as_str())
     }
 
-    /// Downloads `version` into the data folder; it is used from the next connection on.
+    /// Installs sing-box `version` (`None` = the latest release) in place of the core in use; it is used from
+    /// the next connection on.
     pub fn install_core(&mut self, version: Option<String>) {
         if self.status != Status::Stopped || self.core_busy {
             return;
         }
+        let in_use = self.core_version.as_ref().and_then(|r| r.as_ref().ok());
+        let Some(target) = sbox_core::paths::core_update_target(
+            in_use.map(|i| i.path.as_path()),
+            &self.settings.core_path,
+            &self.data_dir,
+        ) else {
+            self.error("A custom core path is set (Settings → Core); update that core yourself or clear the path");
+            return;
+        };
         self.core_busy = true;
-        self.backend.install_core(version, None);
+        self.backend.install_core(version, target, None);
     }
 
     // ---------- notifications ----------
@@ -734,10 +744,11 @@ impl App {
                 Event::CoreInstalled(r) => {
                     self.core_busy = false;
                     match r {
-                        Ok(p) => {
+                        Ok(Some(p)) => {
                             self.notice(format!("sing-box installed: {}", p.display()));
                             self.backend.query_core_version(&self.settings);
                         }
+                        Ok(None) => {}
                         Err(e) => self.error(format!("Core download failed: {e}")),
                     }
                 }

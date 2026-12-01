@@ -195,12 +195,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         .on_hover_text(hint)
                         .clicked()
                     {
-                        app.core_busy = true;
-                        app.backend.install_core(Some(sbox_core::SING_BOX_VERSION.into()), None);
+                        app.install_core(Some(sbox_core::SING_BOX_VERSION.into()));
                     }
                     if ui.add_enabled(enabled, egui::Button::new("Update to latest")).on_hover_text(hint).clicked() {
-                        app.core_busy = true;
-                        app.backend.install_core(None, None);
+                        app.install_core(None);
                     }
                     if busy {
                         ui.spinner();
