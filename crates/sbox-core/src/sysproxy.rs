@@ -52,6 +52,13 @@ mod imp {
             .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(program).is_file()))
     }
 
+    /// GNOME's proxy settings exist: gsettings is installed and has the schema (it often comes without it,
+    /// e.g. on KDE desktops).
+    fn gnome_available() -> bool {
+        has("gsettings")
+            && run("gsettings", &["writable", "org.gnome.system.proxy", "mode"]).is_ok()
+    }
+
     fn kde_tool() -> Option<&'static str> {
         let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
         if !desktop.split(':').any(|d| d.eq_ignore_ascii_case("KDE")) {
@@ -79,74 +86,105 @@ mod imp {
     }
 
     fn kde_notify() {
+        // No shell runs this: an empty string argument is `string:`, not `string:''`.
         let _ = run(
             "dbus-send",
             &[
                 "--type=signal",
                 "/KIO/Scheduler",
                 "org.kde.KIO.Scheduler.reparseSlaveConfiguration",
-                "string:''",
+                "string:",
             ],
         );
     }
 
-    pub fn set(host: &str, port: u16) -> Result<()> {
-        let mut done = false;
+    fn gnome_set(host: &str, port: u16) -> Result<()> {
         let port_s = port.to_string();
-        if has("gsettings") {
-            for p in ["http", "https", "socks"] {
-                let schema = format!("org.gnome.system.proxy.{p}");
-                run("gsettings", &["set", &schema, "host", host])?;
-                run("gsettings", &["set", &schema, "port", &port_s])?;
+        for p in ["http", "https", "socks"] {
+            let schema = format!("org.gnome.system.proxy.{p}");
+            run("gsettings", &["set", &schema, "host", host])?;
+            run("gsettings", &["set", &schema, "port", &port_s])?;
+        }
+        let ignore = format!(
+            "[{}]",
+            BYPASS
+                .iter()
+                .map(|h| format!("'{h}'"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        run(
+            "gsettings",
+            &["set", "org.gnome.system.proxy", "ignore-hosts", &ignore],
+        )?;
+        run(
+            "gsettings",
+            &["set", "org.gnome.system.proxy", "mode", "manual"],
+        )?;
+        Ok(())
+    }
+
+    fn kde_set(tool: &str, host: &str, port: u16) -> Result<()> {
+        let addr = format!("{host} {port}");
+        kde(tool, "httpProxy", &format!("http://{addr}"))?;
+        kde(tool, "httpsProxy", &format!("http://{addr}"))?;
+        kde(tool, "socksProxy", &format!("socks://{addr}"))?;
+        kde(tool, "NoProxyFor", &BYPASS.join(","))?;
+        kde(tool, "ProxyType", "1")?;
+        kde_notify();
+        Ok(())
+    }
+
+    /// Sets GNOME's and (under KDE) KDE's proxy settings. Each is tried on its own, so a failing one (e.g.
+    /// gsettings without GNOME's schemas on a KDE desktop) doesn't stop the other; an error only when none worked.
+    pub fn set(host: &str, port: u16) -> Result<()> {
+        let mut errors = Vec::new();
+        let mut done = false;
+        if gnome_available() {
+            match gnome_set(host, port) {
+                Ok(()) => done = true,
+                Err(e) => errors.push(format!("{e:#}")),
             }
-            let ignore = format!(
-                "[{}]",
-                BYPASS
-                    .iter()
-                    .map(|h| format!("'{h}'"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-            run(
-                "gsettings",
-                &["set", "org.gnome.system.proxy", "ignore-hosts", &ignore],
-            )?;
-            run(
-                "gsettings",
-                &["set", "org.gnome.system.proxy", "mode", "manual"],
-            )?;
-            done = true;
         }
         if let Some(t) = kde_tool() {
-            let addr = format!("{host} {port}");
-            kde(t, "httpProxy", &format!("http://{addr}"))?;
-            kde(t, "httpsProxy", &format!("http://{addr}"))?;
-            kde(t, "socksProxy", &format!("socks://{addr}"))?;
-            kde(t, "NoProxyFor", &BYPASS.join(","))?;
-            kde(t, "ProxyType", "1")?;
-            kde_notify();
-            done = true;
+            match kde_set(t, host, port) {
+                Ok(()) => done = true,
+                Err(e) => errors.push(format!("{e:#}")),
+            }
         }
-        if !done {
+        if done {
+            return Ok(());
+        }
+        if errors.is_empty() {
             bail!(
                 "no supported desktop proxy settings found (needs gsettings or KDE's kwriteconfig)"
             );
         }
-        Ok(())
+        bail!("{}", errors.join("; "))
     }
 
+    /// Turns both off (each attempted even if the other fails). Nothing to do, and Ok, on a desktop with neither.
     pub fn clear() -> Result<()> {
-        if has("gsettings") {
-            run(
+        let mut errors = Vec::new();
+        if gnome_available()
+            && let Err(e) = run(
                 "gsettings",
                 &["set", "org.gnome.system.proxy", "mode", "none"],
-            )?;
+            )
+        {
+            errors.push(format!("{e:#}"));
         }
         if let Some(t) = kde_tool() {
-            kde(t, "ProxyType", "0")?;
-            kde_notify();
+            match kde(t, "ProxyType", "0") {
+                Ok(()) => kde_notify(),
+                Err(e) => errors.push(format!("{e:#}")),
+            }
         }
-        Ok(())
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            bail!("{}", errors.join("; "))
+        }
     }
 }
 
@@ -277,7 +315,8 @@ mod imp {
 
     pub fn set(host: &str, port: u16) -> Result<()> {
         let server = format!("{host}:{port}");
-        let bypass = "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.2*;172.30.*;172.31.*;192.168.*;<local>";
+        // 172.16.0.0/12 spelled out: a `172.2*` wildcard would also match public 172.2.x.x and 172.200+.x.x.
+        let bypass = "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;<local>";
         write(&[
             ("ProxyServer", Some(&server), None),
             ("ProxyOverride", Some(bypass), None),

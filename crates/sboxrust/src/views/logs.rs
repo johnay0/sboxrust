@@ -9,8 +9,18 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 .hint_text("Filter")
                 .desired_width(200.0),
         );
-        if ui.button("Copy").clicked() {
-            let text: Vec<&str> = app.logs.iter().map(String::as_str).collect();
+        let q = app.log_filter.to_lowercase();
+        if ui
+            .button("Copy")
+            .on_hover_text("Copies the lines shown (the filter applies)")
+            .clicked()
+        {
+            let text: Vec<&str> = app
+                .logs
+                .iter()
+                .filter(|l| q.is_empty() || l.to_lowercase().contains(&q))
+                .map(String::as_str)
+                .collect();
             ui.ctx().copy_text(text.join("\n"));
         }
         if ui.button("Clear").clicked() {

@@ -9,12 +9,17 @@ pub const CORE_NAME: &str = if cfg!(windows) {
 };
 
 /// The data directory: `--data-dir`/`SBOXRUST_DATA_DIR`, a `data` folder next to the executable when a
-/// `portable` marker file is there, else the platform's config directory.
+/// `portable` marker file is there, else the platform's config directory. Always absolute: the core runs in
+/// another folder, so relative paths in its command line would point elsewhere.
 pub fn data_dir(override_dir: Option<&Path>) -> PathBuf {
+    crate::util::absolute(&data_dir_as_given(override_dir))
+}
+
+fn data_dir_as_given(override_dir: Option<&Path>) -> PathBuf {
     if let Some(d) = override_dir {
         return d.to_path_buf();
     }
-    if let Some(d) = std::env::var_os("SBOXRUST_DATA_DIR") {
+    if let Some(d) = std::env::var_os("SBOXRUST_DATA_DIR").filter(|d| !d.is_empty()) {
         return PathBuf::from(d);
     }
     if let Some(exe_dir) = exe_dir()
@@ -36,6 +41,10 @@ pub fn exe_dir() -> Option<PathBuf> {
 /// Candidate core locations, in order: the configured path, the managed copy in the data directory (written by
 /// the updater), next to the executable (release bundles), `../Resources` on macOS bundles, then `PATH`.
 pub fn find_core(configured: &str, data_dir: &Path) -> Option<PathBuf> {
+    find_core_as_given(configured, data_dir).map(|p| crate::util::absolute(&p))
+}
+
+fn find_core_as_given(configured: &str, data_dir: &Path) -> Option<PathBuf> {
     if !configured.trim().is_empty() {
         let p = PathBuf::from(configured.trim());
         return p.is_file().then_some(p);

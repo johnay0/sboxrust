@@ -19,6 +19,23 @@ pub fn grant(core: &Path) -> Result<()> {
     imp::grant(core)
 }
 
+/// Grants TUN privileges to the core sboxrust uses and returns the file that got them. On macOS a core that isn't
+/// a custom path (the one inside the app bundle, which must stay intact) is copied to `managed` (the data
+/// folder's core, which is found first) and the copy is made setuid. Everywhere else, and for a custom core path
+/// (the only core sboxrust runs then), the core itself gets them.
+pub fn grant_core(core: &Path, managed: &Path, custom_path: bool) -> Result<std::path::PathBuf> {
+    if cfg!(target_os = "macos") && !custom_path && core != managed {
+        if let Some(dir) = managed.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::copy(core, managed)?;
+        grant(managed)?;
+        return Ok(managed.to_path_buf());
+    }
+    grant(core)?;
+    Ok(core.to_path_buf())
+}
+
 /// Explains what [`grant`] will do, for the confirmation dialog.
 pub fn grant_description() -> &'static str {
     imp::DESCRIPTION
@@ -122,15 +139,21 @@ mod imp {
     }
 
     pub fn grant(core: &Path) -> Result<()> {
-        let p = core
-            .to_string_lossy()
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"")
-            .replace('\'', "'\\''");
-        let script = format!(
-            "do shell script \"chown root:wheel '{p}' && chmod 4755 '{p}'\" with administrator privileges with prompt \"sboxrust needs to allow sing-box to create the TUN interface.\""
-        );
-        let out = Command::new("osascript").args(["-e", &script]).output()?;
+        // The path goes in as an argument and AppleScript's `quoted form of` quotes it for the shell, so nothing
+        // in it needs escaping here.
+        let out = Command::new("osascript")
+            .args([
+                "-e",
+                "on run argv",
+                "-e",
+                "set p to quoted form of (item 1 of argv)",
+                "-e",
+                "do shell script \"chown root:wheel \" & p & \" && chmod 4755 \" & p with administrator privileges with prompt \"sboxrust needs to allow sing-box to create the TUN interface.\"",
+                "-e",
+                "end run",
+            ])
+            .arg(core)
+            .output()?;
         if !out.status.success() {
             bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
         }
@@ -198,7 +221,7 @@ mod imp {
         let params = wide(
             &args
                 .iter()
-                .map(|a| format!("\"{}\"", a.replace('"', "\\\"")))
+                .map(|a| super::windows_quote(a))
                 .collect::<Vec<_>>()
                 .join(" "),
         );
@@ -239,5 +262,49 @@ mod imp {
     }
     pub fn relaunch_elevated(_args: &[String]) -> Result<()> {
         bail!("not supported on this platform")
+    }
+}
+
+/// Quotes one argument for a Windows command line (the rules `CommandLineToArgvW` undoes): backslashes are only
+/// special before a quote, so they are doubled there and before the closing quote.
+#[cfg(any(windows, test))]
+fn windows_quote(a: &str) -> String {
+    if !a.is_empty() && !a.contains([' ', '\t', '\n', '\x0b', '"']) {
+        return a.to_owned();
+    }
+    let mut out = String::from('"');
+    let mut backslashes = 0;
+    for c in a.chars() {
+        match c {
+            '\\' => backslashes += 1,
+            '"' => {
+                out.push_str(&"\\".repeat(backslashes * 2 + 1));
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                out.push_str(&"\\".repeat(backslashes));
+                out.push(c);
+                backslashes = 0;
+            }
+        }
+    }
+    out.push_str(&"\\".repeat(backslashes * 2));
+    out.push('"');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::windows_quote;
+
+    #[test]
+    fn windows_arguments() {
+        assert_eq!(windows_quote("--connect"), "--connect");
+        assert_eq!(windows_quote(r"D:\x\"), r"D:\x\");
+        assert_eq!(windows_quote(r"D:\my data\"), r#""D:\my data\\""#);
+        assert_eq!(windows_quote(r#"a"b"#), r#""a\"b""#);
+        assert_eq!(windows_quote(r#"a\"b"#), r#""a\\\"b""#);
+        assert_eq!(windows_quote(""), r#""""#);
     }
 }

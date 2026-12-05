@@ -71,7 +71,10 @@ fn update_state(app: &mut App, ui: &mut egui::Ui) {
                 !running && !app.core_busy,
                 egui::Button::new("Update").small(),
             )
-            .on_hover_text(format!("Download sing-box {latest} into the data folder"))
+            .on_hover_text(format!(
+                "{} (version {latest})",
+                crate::views::settings::core_install_hint(app)
+            ))
             .on_disabled_hover_text("Disconnect first");
         if r.clicked() {
             app.install_core(Some(latest.clone()));

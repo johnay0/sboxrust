@@ -12,6 +12,8 @@ use crate::util::write_atomic;
 fn agent(proxy: Option<&str>, timeout: u64) -> Result<ureq::Agent> {
     let mut cfg = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(timeout)))
+        // An unreachable server fails fast instead of using up the whole timeout.
+        .timeout_connect(Some(Duration::from_secs(20)))
         .user_agent(concat!("sboxrust/", env!("CARGO_PKG_VERSION")));
     if let Some(p) = proxy {
         cfg = cfg.proxy(Some(ureq::Proxy::new(p)?));
@@ -83,16 +85,54 @@ pub fn platform() -> Result<String> {
 }
 
 pub fn latest_core_version(proxy: Option<&str>) -> Result<String> {
-    let body = get_bytes(
-        "https://api.github.com/repos/SagerNet/sing-box/releases/latest",
-        proxy,
-        30,
-    )?;
-    let v: serde_json::Value = serde_json::from_slice(&body)?;
-    v["tag_name"]
-        .as_str()
-        .map(|t| t.trim_start_matches('v').to_owned())
-        .ok_or_else(|| anyhow!("no tag_name in GitHub's answer"))
+    latest_release_tag("SagerNet/sing-box", proxy).map(|t| t.trim_start_matches('v').to_owned())
+}
+
+/// The tag of a GitHub repository's latest release. Asks the API first, then falls back to the
+/// `releases/latest` web redirect, which isn't rate-limited: the API allows 60 requests an hour per address,
+/// and a proxy's exit address is shared by many users.
+pub fn latest_release_tag(repo: &str, proxy: Option<&str>) -> Result<String> {
+    let api = (|| -> Result<String> {
+        let body = get_bytes(
+            &format!("https://api.github.com/repos/{repo}/releases/latest"),
+            proxy,
+            30,
+        )?;
+        let v: serde_json::Value = serde_json::from_slice(&body)?;
+        v["tag_name"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| anyhow!("no tag_name in GitHub's answer"))
+    })();
+    api.or_else(|e| latest_tag_from_redirect(repo, proxy).map_err(|_| e))
+}
+
+/// `https://github.com/<repo>/releases/latest` redirects to `…/releases/tag/<tag>`.
+pub fn latest_tag_from_redirect(repo: &str, proxy: Option<&str>) -> Result<String> {
+    let mut cfg = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(30)))
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .user_agent(concat!("sboxrust/", env!("CARGO_PKG_VERSION")));
+    if let Some(p) = proxy {
+        cfg = cfg.proxy(Some(ureq::Proxy::new(p)?));
+    }
+    let agent: ureq::Agent = cfg.build().into();
+    let url = format!("https://github.com/{repo}/releases/latest");
+    let r = agent
+        .get(&url)
+        .call()
+        .with_context(|| format!("GET {url}"))?;
+    let location = r
+        .headers()
+        .get("location")
+        .and_then(|l| l.to_str().ok())
+        .ok_or_else(|| anyhow!("GET {url}: HTTP {} without a redirect", r.status()))?;
+    location
+        .rsplit_once("/releases/tag/")
+        .map(|(_, t)| t.trim_end_matches('/').to_owned())
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| anyhow!("GET {url}: unexpected redirect to {location}"))
 }
 
 /// Downloads sing-box `version` and installs it (binary plus `libcronet`, used by the naive outbound) into `dest_dir`.
@@ -109,8 +149,10 @@ pub fn install_core(version: &str, dest_dir: &Path, proxy: Option<&str>) -> Resu
     let bytes = get_bytes(&url, proxy, 600)?;
     std::fs::create_dir_all(dest_dir)?;
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    // Only the file name is used (split on both separators: a zip entry may use `\\`), so no entry can write
+    // outside `dest_dir`.
     let wanted = |n: &str| -> Option<String> {
-        let base = n.rsplit('/').next()?.to_owned();
+        let base = n.rsplit(['/', '\\']).next()?.to_owned();
         (base == crate::paths::CORE_NAME || base.starts_with("libcronet")).then_some(base)
     };
     if ext == "zip" {
@@ -158,9 +200,12 @@ pub fn install_core_privileged(
     dest_dir: &Path,
     proxy: Option<&str>,
 ) -> Result<PathBuf> {
-    let tmp = std::env::temp_dir().join(format!("sboxrust-core-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    install_core(version, &tmp, proxy)?;
+    // A fresh folder only this user can open: what `pkexec install` copies as root can't be swapped meanwhile.
+    let tmp = crate::util::private_temp_dir("sboxrust-core")?;
+    if let Err(e) = install_core(version, &tmp, proxy) {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(e);
+    }
     let files: Vec<PathBuf> = std::fs::read_dir(&tmp)?
         .filter_map(|e| e.ok())
         .map(|e| e.path())

@@ -18,6 +18,8 @@ egui_extras = "0.37"
 arboard = { version = "3", default-features = false }
 qrcodegen = "1.8"
 image = { version = "0.25", default-features = false, features = ["png"] }
+# SIGTERM/SIGINT/SIGHUP (logout, kill, terminal closed) quit cleanly: core stopped, system proxy cleared.
+ctrlc = { version = "3", features = ["termination"] }
 
 
 [build-dependencies]

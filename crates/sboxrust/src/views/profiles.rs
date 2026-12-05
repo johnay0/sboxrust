@@ -91,12 +91,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Vec<Action> {
     let mut rows: Vec<&Profile> = app
         .store
         .in_group(app.group)
-        .filter(|p| {
-            q.is_empty()
-                || p.name.to_lowercase().contains(&q)
-                || p.address().to_lowercase().contains(&q)
-                || p.kind().contains(&q)
-        })
+        .filter(|p| matches_filter(p, &q))
         .collect();
     match app.sort {
         SortBy::None => {}
@@ -108,6 +103,19 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Vec<Action> {
         }),
     }
 
+    if rows.is_empty() && !group_ids.is_empty() {
+        ui.add_space(40.0);
+        ui.vertical_centered(|ui| {
+            ui.label(
+                RichText::new(format!("No profiles match \"{}\"", app.search.trim())).size(18.0),
+            );
+            ui.add_space(8.0);
+            if ui.button("Clear the filter").clicked() {
+                app.search.clear();
+            }
+        });
+        return actions;
+    }
     if rows.is_empty() {
         ui.add_space(40.0);
         ui.vertical_centered(|ui| {
@@ -134,8 +142,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Vec<Action> {
     let running = app
         .running_profile
         .filter(|_| app.status == Status::Running);
-    let shift = ui.input(|i| i.modifiers.command || i.modifiers.shift);
-    TableBuilder::new(ui)
+    let (toggle, range) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
+    let scroll_to = keyboard(app, ui, &rows, &mut actions);
+    let mut table = TableBuilder::new(ui);
+    if let Some(i) = scroll_to {
+        table = table.scroll_to_row(i, None);
+    }
+    table
         .striped(true)
         .sense(egui::Sense::click())
         .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
@@ -210,13 +223,24 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Vec<Action> {
                 if r.double_clicked() {
                     actions.push(Action::Activate(p.id));
                 } else if r.clicked() {
-                    if shift {
-                        // Ctrl/Shift-click toggles the row in the multi-selection.
-                        let mut set = app.highlight.clone();
-                        if !set.remove(&p.id) {
-                            set.insert(p.id);
-                        }
+                    if range {
+                        // Shift-click selects every row between the last clicked one and this one.
+                        let here = row.index();
+                        let from = app
+                            .select_anchor
+                            .and_then(|a| rows.iter().position(|p| p.id == a))
+                            .unwrap_or(here);
+                        let (a, b) = (from.min(here), from.max(here));
+                        let mut set = if toggle {
+                            app.highlight.clone()
+                        } else {
+                            Default::default()
+                        };
+                        set.extend(rows[a..=b].iter().map(|p| p.id));
                         actions.push(Action::SetHighlight(set));
+                    } else if toggle {
+                        // Ctrl-click toggles the row in the multi-selection.
+                        actions.push(Action::Toggle(p.id));
                     } else {
                         actions.push(Action::Select(p.id));
                     }
@@ -287,6 +311,66 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Vec<Action> {
     actions
 }
 
+/// Keys for the list, when no text field or dialog has the keyboard: ↑/↓ move the selection, Shift extends it,
+/// Enter connects (or switches to) the selected profile, Delete deletes the selection, Ctrl+A selects all shown.
+/// Returns the row to scroll to.
+fn keyboard(
+    app: &App,
+    ui: &egui::Ui,
+    rows: &[&Profile],
+    actions: &mut Vec<Action>,
+) -> Option<usize> {
+    if app.dialog.is_some() || ui.ctx().egui_wants_keyboard_input() || rows.is_empty() {
+        return None;
+    }
+    let (up, down, enter, delete, all, shift, command) = ui.input(|i| {
+        (
+            i.key_pressed(egui::Key::ArrowUp),
+            i.key_pressed(egui::Key::ArrowDown),
+            i.key_pressed(egui::Key::Enter),
+            i.key_pressed(egui::Key::Delete),
+            i.modifiers.command && i.key_pressed(egui::Key::A),
+            i.modifiers.shift,
+            i.modifiers.command,
+        )
+    });
+    let current = app
+        .select_anchor
+        .filter(|a| app.highlight.contains(a))
+        .and_then(|a| rows.iter().position(|p| p.id == a));
+    if up || down {
+        let next = match current {
+            Some(i) if up => i.saturating_sub(1),
+            Some(i) => (i + 1).min(rows.len() - 1),
+            None if up => rows.len() - 1,
+            None => 0,
+        };
+        let id = rows[next].id;
+        if shift {
+            actions.push(Action::Extend(id));
+        } else {
+            actions.push(Action::Select(id));
+        }
+        return Some(next);
+    }
+    if all {
+        actions.push(Action::SetHighlight(rows.iter().map(|p| p.id).collect()));
+    } else if enter && !command {
+        if let Some(i) = current {
+            actions.push(Action::Activate(rows[i].id));
+        }
+    } else if delete && !app.highlight.is_empty() {
+        // In list order, so the confirmation counts what is visible.
+        let ids: Vec<u64> = rows
+            .iter()
+            .map(|p| p.id)
+            .filter(|id| app.highlight.contains(id))
+            .collect();
+        actions.push(Action::Delete(ids));
+    }
+    None
+}
+
 const TEMPLATE: &str = r#"{
   "type": "vless",
   "server": "example.com",
@@ -299,3 +383,11 @@ const TEMPLATE: &str = r#"{
     "utls": { "enabled": true, "fingerprint": "chrome" }
   }
 }"#;
+
+/// Whether a profile is shown for the filter text `q` (already lowercase).
+pub fn matches_filter(p: &Profile, q: &str) -> bool {
+    q.is_empty()
+        || p.name.to_lowercase().contains(q)
+        || p.address().to_lowercase().contains(q)
+        || p.kind().contains(q)
+}

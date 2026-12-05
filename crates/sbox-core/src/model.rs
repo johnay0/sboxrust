@@ -87,6 +87,10 @@ pub struct Group {
     /// Auto-update interval in hours; 0 = manual.
     #[serde(default)]
     pub auto_update_hours: u32,
+    /// User-Agent sent when fetching this subscription; empty = the one in Settings. Providers pick the format
+    /// (and sometimes the node list) by User-Agent.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub user_agent: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -175,8 +179,35 @@ impl Store {
             .collect()
     }
 
+    /// Splits `parsed` into the profiles not already in `group` (nor earlier in `parsed`) and the number of
+    /// duplicates left out. A duplicate has the same outbound (server, credentials, transport…) whatever its name.
+    pub fn without_duplicates(&self, group: u64, parsed: Vec<Parsed>) -> (Vec<Parsed>, usize) {
+        let key = |outbound: &serde_json::Value, extra: &[serde_json::Value]| {
+            let mut o = outbound.clone();
+            if let Some(m) = o.as_object_mut() {
+                m.remove("tag");
+            }
+            serde_json::to_string(&(o, extra)).unwrap_or_default()
+        };
+        let mut seen: std::collections::HashSet<String> = self
+            .in_group(group)
+            .map(|p| key(&p.outbound, &p.extra))
+            .collect();
+        let total = parsed.len();
+        let fresh: Vec<Parsed> = parsed
+            .into_iter()
+            .filter(|p| seen.insert(key(&p.outbound, &p.extra)))
+            .collect();
+        let dropped = total - fresh.len();
+        (fresh, dropped)
+    }
+
     /// Replaces a subscription group's profiles, keeping the ids (and so the selection) of unchanged names.
+    /// Does nothing if the group no longer exists (e.g. deleted while its update was downloading).
     pub fn replace_group_profiles(&mut self, group: u64, parsed: Vec<Parsed>) {
+        if self.group(group).is_none() {
+            return;
+        }
         let old: Vec<Profile> = self
             .profiles
             .iter()

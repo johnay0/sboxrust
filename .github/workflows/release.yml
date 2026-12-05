@@ -7,8 +7,9 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
+# Only the publish job writes; the builds (which run third-party build scripts) get a read-only token.
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -61,6 +62,8 @@ jobs:
     needs: build
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
@@ -100,3 +103,5 @@ jobs:
         with:
           files: dist/*
           body_path: notes.md
+          # vX.Y.Z-rc.1 and the like are pre-releases: the "latest release" updaters look at skips them.
+          prerelease: ${{ contains(github.ref_name, '-') }}

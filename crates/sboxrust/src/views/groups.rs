@@ -27,7 +27,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Vec<Action> {
                     id: None,
                     name: String::new(),
                     url: String::new(),
-                    hours: 12,
+                    hours: crate::app::DEFAULT_SUB_HOURS,
+                    user_agent: String::new(),
                 });
             }
         });

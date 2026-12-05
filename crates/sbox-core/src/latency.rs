@@ -1,7 +1,6 @@
 //! URL tests: through a running core's Clash API, or a throwaway core started just for testing.
 
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -38,7 +37,8 @@ pub fn test_via_api(
 }
 
 /// Starts a temporary core holding `profiles` and tests them. Profiles that make the config invalid are
-/// reported as errors with the core's message.
+/// reported as errors with the core's message. Each call works in its own folder next to `work_dir`
+/// (`work_dir`'s name plus a random suffix), removed afterwards, so tests can run at the same time.
 pub fn test_standalone(
     core: &Path,
     work_dir: &Path,
@@ -47,7 +47,25 @@ pub fn test_standalone(
     timeout_ms: u64,
     report: &(dyn Fn(u64, Result<u64>) + Sync),
 ) -> Result<()> {
-    std::fs::create_dir_all(work_dir)?;
+    crate::process::check_version(core)?;
+    let name = work_dir
+        .file_name()
+        .map_or_else(|| "test".into(), |n| n.to_string_lossy().into_owned());
+    let dir = work_dir.with_file_name(format!("{name}-{}", &random_secret()[..12]));
+    std::fs::create_dir_all(&dir)?;
+    let r = run_standalone(core, &dir, profiles, url, timeout_ms, report);
+    let _ = std::fs::remove_dir_all(&dir);
+    r
+}
+
+fn run_standalone(
+    core: &Path,
+    work_dir: &Path,
+    profiles: &[&Profile],
+    url: &str,
+    timeout_ms: u64,
+    report: &(dyn Fn(u64, Result<u64>) + Sync),
+) -> Result<()> {
     let cfg_path = work_dir.join("test.json");
     let secret = random_secret();
     // Find the profiles the core accepts: check all at once, split on failure.
@@ -76,20 +94,14 @@ pub fn test_standalone(
         &cfg_path,
         build_test(&good, port, &secret).to_string().as_bytes(),
     )?;
-    let (tx, rx) = std::sync::mpsc::channel();
-    let mut proc = CoreProcess::start(core, &cfg_path, work_dir, tx)?;
-    let logs = Mutex::new(Vec::new());
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let proc = CoreProcess::start(core, &cfg_path, work_dir, tx)?;
     let api = ClashApi::new(port, &secret);
-    let ready = api.wait_ready(Duration::from_secs(10));
-    while let Ok(l) = rx.try_recv() {
-        logs.lock().unwrap().push(l);
-    }
-    if let Err(e) = ready {
+    if let Err(e) = api.wait_ready(Duration::from_secs(10)) {
+        let detail = proc.failure_detail();
         proc.stop();
-        let tail = logs.lock().unwrap().join("\n");
-        anyhow::bail!("{e}\n{tail}");
+        anyhow::bail!("{e}\n{detail}");
     }
-    let _ = proc.exited();
     let ids: Vec<u64> = good.iter().map(|p| p.id).collect();
     test_via_api(&api, &ids, url, timeout_ms, report);
     proc.stop();

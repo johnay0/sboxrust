@@ -192,10 +192,70 @@ impl Settings {
     }
 
     pub fn load(data_dir: &Path) -> Self {
-        std::fs::read_to_string(Self::path(data_dir))
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default()
+        Self::load_checked(data_dir).0
+    }
+
+    /// Loads the settings, keeping every valid value. Values that can't be read (e.g. hand-edited, or written by
+    /// a newer version) fall back to their defaults; a file that isn't JSON at all is moved aside. Either way the
+    /// original is kept as `settings.broken-<time>.json`, and the message says what happened.
+    pub fn load_checked(data_dir: &Path) -> (Self, Option<String>) {
+        let path = Self::path(data_dir);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Self::default(), None),
+            Err(e) => {
+                return (
+                    Self::default(),
+                    Some(format!("{} could not be read: {e}", path.display())),
+                );
+            }
+        };
+        let backup = data_dir.join(format!("settings.broken-{}.json", crate::util::now_secs()));
+        match parse_lenient(&text) {
+            Ok((mut s, dropped)) => {
+                s.migrate();
+                if dropped.is_empty() {
+                    return (s, None);
+                }
+                let saved = std::fs::copy(&path, &backup).is_ok();
+                let msg = format!(
+                    "Some settings could not be read and were reset to their defaults: {}{}",
+                    dropped.join(", "),
+                    if saved {
+                        format!(" (the original file was saved as {})", backup.display())
+                    } else {
+                        String::new()
+                    }
+                );
+                (s, Some(msg))
+            }
+            Err(e) => {
+                let moved = std::fs::rename(&path, &backup).is_ok();
+                let msg = format!(
+                    "settings.json could not be read ({e}), so the defaults are used{}",
+                    if moved {
+                        format!("; the file was moved to {}", backup.display())
+                    } else {
+                        String::new()
+                    }
+                );
+                (Self::default(), Some(msg))
+            }
+        }
+    }
+
+    /// Keeps values written by older versions current.
+    fn migrate(&mut self) {
+        // The default User-Agent names the sboxrust and sing-box versions; older versions saved theirs.
+        let ua = self.subscription_user_agent.trim();
+        let mut words = ua.split(' ');
+        let generated = matches!(
+            (words.next(), words.next(), words.next()),
+            (Some(a), Some(b), None) if a.starts_with("sboxrust/") && b.starts_with("sing-box/")
+        );
+        if ua.is_empty() || generated {
+            self.subscription_user_agent = Self::default().subscription_user_agent;
+        }
     }
 
     pub fn save(&self, data_dir: &Path) -> Result<()> {
@@ -203,5 +263,94 @@ impl Settings {
             &Self::path(data_dir),
             serde_json::to_string_pretty(self)?.as_bytes(),
         )
+    }
+}
+
+/// Parses settings, dropping (and naming) the fields whose values don't fit, instead of failing on the first one.
+fn parse_lenient(text: &str) -> Result<(Settings, Vec<String>)> {
+    let v: serde_json::Value = serde_json::from_str(text)?;
+    if let Ok(s) = serde_json::from_value::<Settings>(v.clone()) {
+        return Ok((s, Vec::new()));
+    }
+    let serde_json::Value::Object(map) = v else {
+        anyhow::bail!("not a JSON object");
+    };
+    let mut good = serde_json::Map::new();
+    let mut dropped = Vec::new();
+    for (k, val) in map {
+        let mut trial = good.clone();
+        trial.insert(k.clone(), val.clone());
+        if serde_json::from_value::<Settings>(serde_json::Value::Object(trial)).is_ok() {
+            good.insert(k, val);
+        } else {
+            dropped.push(k);
+        }
+    }
+    Ok((
+        serde_json::from_value(serde_json::Value::Object(good))?,
+        dropped,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir() -> PathBuf {
+        let d =
+            std::env::temp_dir().join(format!("sbox-settings-{}", crate::util::random_secret()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn bad_values_fall_back_one_by_one() {
+        let d = dir();
+        std::fs::write(
+            Settings::path(&d),
+            r#"{"mixed_port": 70000, "tun_stack": "future", "direct_rules": "example.com", "subscription_user_agent": "sboxrust/0.1.0 sing-box/1.12.0"}"#,
+        )
+        .unwrap();
+        let (s, msg) = Settings::load_checked(&d);
+        assert_eq!(s.direct_rules, "example.com");
+        assert_eq!(s.mixed_port, 2080);
+        assert_eq!(s.tun_stack, TunStack::Mixed);
+        assert_eq!(
+            s.subscription_user_agent,
+            Settings::default().subscription_user_agent
+        );
+        let msg = msg.unwrap();
+        assert!(
+            msg.contains("mixed_port") && msg.contains("tun_stack"),
+            "{msg}"
+        );
+        // The original is kept.
+        assert!(std::fs::read_dir(&d).unwrap().flatten().any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("settings.broken-")
+        }));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn unparsable_file_is_moved_aside() {
+        let d = dir();
+        std::fs::write(Settings::path(&d), "{ not json").unwrap();
+        let (s, msg) = Settings::load_checked(&d);
+        assert_eq!(s, Settings::default());
+        assert!(msg.is_some());
+        assert!(!Settings::path(&d).exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn custom_user_agent_is_kept() {
+        let mut s = Settings {
+            subscription_user_agent: "clash.meta".into(),
+            ..Settings::default()
+        };
+        s.migrate();
+        assert_eq!(s.subscription_user_agent, "clash.meta");
     }
 }

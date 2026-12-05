@@ -20,10 +20,17 @@ pub enum Event {
     Log(String),
     Connected(Result<ConnectedInfo, ConnectError>),
     Stopped,
-    CoreExited(i32),
+    /// The core died on its own: exit code and its last error lines.
+    CoreExited(i32, String),
     Traffic(Traffic),
     Latency(u64, Result<u64, String>),
-    LatencyDone,
+    /// A latency test batch finished (its profile ids).
+    LatencyDone(Vec<u64>),
+    /// Result of switching the running selector to a profile: `Ok(false)` = not in the running config.
+    Switched {
+        id: u64,
+        result: Result<bool, String>,
+    },
     SubUpdated {
         group: u64,
         result: Result<SubResult, String>,
@@ -62,6 +69,8 @@ pub struct ConnectedInfo {
     pub selected: u64,
     pub missing_rule_sets: Vec<RuleSetRef>,
     pub fallback_reason: Option<String>,
+    /// Problems that didn't stop the connection (e.g. the system proxy could not be set).
+    pub warnings: Vec<String>,
 }
 
 pub enum ConnectError {
@@ -73,6 +82,8 @@ pub struct SubResult {
     pub profiles: Vec<Parsed>,
     pub info: Option<SubInfo>,
     pub title: Option<String>,
+    /// How often the provider suggests updating, in hours.
+    pub update_interval_hours: Option<u32>,
     pub errors: Vec<String>,
 }
 
@@ -81,9 +92,23 @@ pub struct Backend {
     pub rx: Receiver<Event>,
     ctx: egui::Context,
     pub data_dir: PathBuf,
+    /// The running session. Only background threads lock it (stopping a core can take seconds).
     session: Arc<Mutex<Option<Session>>>,
+    /// The running core's API, set and cleared with the session, for the UI thread: its lock is never held long.
+    api: Arc<Mutex<Option<ClashApi>>>,
     traffic_stop: Arc<AtomicBool>,
     pub busy_connecting: bool,
+}
+
+/// Takes the session out of its slot, releasing the lock before the caller stops it.
+fn take_session(slot: &Mutex<Option<Session>>) -> Option<Session> {
+    slot.lock().ok().and_then(|mut g| g.take())
+}
+
+fn set_api(api: &Mutex<Option<ClashApi>>, value: Option<ClashApi>) {
+    if let Ok(mut g) = api.lock() {
+        *g = value;
+    }
 }
 
 impl Backend {
@@ -95,6 +120,7 @@ impl Backend {
             ctx,
             data_dir,
             session: Arc::new(Mutex::new(None)),
+            api: Arc::new(Mutex::new(None)),
             traffic_stop: Arc::new(AtomicBool::new(false)),
             busy_connecting: false,
         }
@@ -120,7 +146,7 @@ impl Backend {
     }
 
     pub fn api(&self) -> Option<ClashApi> {
-        self.session.lock().ok()?.as_ref().map(|s| s.api.clone())
+        self.api.lock().ok()?.clone()
     }
 
     pub fn connect(&mut self, settings: Settings, store: Store, selected: u64) {
@@ -131,11 +157,13 @@ impl Backend {
         self.stop_traffic();
         let data_dir = self.data_dir.clone();
         let slot = self.session.clone();
+        let api_slot = self.api.clone();
         let stop = Arc::new(AtomicBool::new(false));
         self.traffic_stop = stop.clone();
         self.spawn(move |tx| {
             // Replace any running session first.
-            if let Some(old) = slot.lock().unwrap().take() {
+            set_api(&api_slot, None);
+            if let Some(old) = take_session(&slot) {
                 old.stop();
             }
             let core = match session::locate_core(&settings, &data_dir) {
@@ -169,9 +197,13 @@ impl Backend {
                         selected: s.selected,
                         missing_rule_sets: s.missing_rule_sets.clone(),
                         fallback_reason: s.fallback_reason.clone(),
+                        warnings: s.warnings.clone(),
                     };
                     let api = s.api.clone();
-                    *slot.lock().unwrap() = Some(s);
+                    set_api(&api_slot, Some(api.clone()));
+                    if let Ok(mut g) = slot.lock() {
+                        *g = Some(s);
+                    }
                     let _ = tx.send(Event::Connected(Ok(info)));
                     // Traffic stream + exit watch.
                     let tx2 = tx.clone();
@@ -183,13 +215,19 @@ impl Backend {
                     });
                     while !stop.load(Ordering::Relaxed) {
                         std::thread::sleep(Duration::from_millis(500));
-                        let mut guard = slot.lock().unwrap();
-                        let Some(s) = guard.as_mut() else { break };
-                        if let Some(code) = s.exited() {
-                            if let Some(s) = guard.take() {
+                        let exited = {
+                            let Ok(mut guard) = slot.lock() else { break };
+                            let Some(s) = guard.as_mut() else { break };
+                            s.exited()
+                        };
+                        if let Some(code) = exited {
+                            set_api(&api_slot, None);
+                            let detail = take_session(&slot).map(|s| {
+                                let d = s.failure_detail();
                                 s.stop();
-                            }
-                            let _ = tx.send(Event::CoreExited(code));
+                                d
+                            });
+                            let _ = tx.send(Event::CoreExited(code, detail.unwrap_or_default()));
                             break;
                         }
                     }
@@ -212,45 +250,50 @@ impl Backend {
 
     pub fn disconnect(&mut self) {
         self.stop_traffic();
+        set_api(&self.api, None);
         let slot = self.session.clone();
         self.spawn(move |tx| {
-            if let Some(s) = slot.lock().unwrap().take() {
+            if let Some(s) = take_session(&slot) {
                 s.stop();
             }
             let _ = tx.send(Event::Stopped);
         });
     }
 
-    /// Stops synchronously (app exit), so the system proxy is cleared before the process ends.
+    /// Stops synchronously (app exit), so the system proxy is cleared before the process ends. Also stops a core
+    /// whose connection is still being set up, and any latency-test core.
     pub fn shutdown(&mut self) {
         self.stop_traffic();
-        if let Ok(mut g) = self.session.lock()
-            && let Some(s) = g.take()
-        {
+        set_api(&self.api, None);
+        sbox_core::process::stop_all();
+        if let Some(s) = take_session(&self.session) {
             s.stop();
         }
     }
 
-    /// Switches profile inside the running config. Returns false when a restart is needed.
-    pub fn switch(&self, id: u64) -> bool {
-        let mut g = self.session.lock().unwrap();
-        match g.as_mut() {
-            Some(s) => match s.switch(id) {
-                Ok(true) => true,
-                Ok(false) => false,
-                Err(e) => {
-                    let _ = self.tx.send(Event::Error(format!("switch failed: {e:#}")));
-                    false
-                }
-            },
-            None => false,
-        }
+    /// Switches profile inside the running config; answers with [`Event::Switched`].
+    pub fn switch(&self, id: u64) {
+        let slot = self.session.clone();
+        self.spawn(move |tx| {
+            let result = match slot.lock() {
+                Ok(mut g) => match g.as_mut() {
+                    Some(s) => s.switch(id).map_err(|e| format!("{e:#}")),
+                    None => Ok(false),
+                },
+                Err(_) => Ok(false),
+            };
+            let _ = tx.send(Event::Switched { id, result });
+        });
     }
 
     pub fn set_mode(&self, mode: &'static str) {
         if let Some(api) = self.api() {
-            self.spawn(move |tx| {
-                if let Err(e) = api.set_mode(mode) {
+            self.spawn(move |tx| match api.set_mode(mode) {
+                // Connections already open keep their old route otherwise.
+                Ok(()) => {
+                    let _ = api.close_all_connections();
+                }
+                Err(e) => {
                     let _ = tx.send(Event::Error(format!("mode: {e:#}")));
                 }
             });
@@ -260,9 +303,11 @@ impl Backend {
     pub fn set_system_proxy(&self, on: bool) {
         let slot = self.session.clone();
         self.spawn(move |tx| {
-            if let Some(s) = slot.lock().unwrap().as_mut()
-                && let Err(e) = s.set_system_proxy(on)
-            {
+            let r = match slot.lock() {
+                Ok(mut g) => g.as_mut().map(|s| s.set_system_proxy(on)),
+                Err(_) => None,
+            };
+            if let Some(Err(e)) = r {
                 let _ = tx.send(Event::Error(format!("system proxy: {e:#}")));
             }
         });
@@ -278,6 +323,7 @@ impl Backend {
             let report = |id: u64, r: anyhow::Result<u64>| {
                 let _ = tx.send(Event::Latency(id, r.map_err(|e| short_err(&e))));
             };
+            let ids: Vec<u64> = profiles.iter().map(|p| p.id).collect();
             // Profiles in the running config go through its API; the rest through a temporary core.
             let (live, other): (Vec<Profile>, Vec<Profile>) = profiles
                 .into_iter()
@@ -303,7 +349,7 @@ impl Backend {
                     }
                 }
             }
-            let _ = tx.send(Event::LatencyDone);
+            let _ = tx.send(Event::LatencyDone(ids));
         });
     }
 
@@ -330,6 +376,7 @@ impl Backend {
                         profiles: r.profiles,
                         info: f.info,
                         title: f.title,
+                        update_interval_hours: f.update_interval_hours,
                         errors: r.errors,
                     }
                 })
@@ -378,7 +425,11 @@ impl Backend {
                 let _ = tx.send(Event::Notice(format!("Downloading sing-box {v}…")));
                 let path = match &target {
                     CoreTarget::Dir(dir) => download::install_core(&v, dir, proxy.as_deref())
-                        .or_else(|_| download::install_core(&v, dir, None))?,
+                        .or_else(|e| match proxy {
+                            // Through the proxy failed: try directly once.
+                            Some(_) => download::install_core(&v, dir, None),
+                            None => Err(e),
+                        })?,
                     CoreTarget::Privileged(dir) => {
                         download::install_core_privileged(&v, dir, proxy.as_deref())?
                     }
@@ -421,30 +472,39 @@ impl Backend {
                         Err(e)
                     }
                 })
-                .map_err(|e| e.to_string().lines().next().unwrap_or("failed").to_owned());
+                .map_err(|e| first_line(&format!("{e:#}")));
             let _ = tx.send(Event::AppUpdate(r));
         });
     }
 
     /// Downloads and verifies the update (through the proxy while connected), then stops the core and installs.
+    /// The connection stays up until the download is verified; [`Event::Stopped`] is sent when it is stopped.
     pub fn update_app(&mut self, release: sbox_core::selfupdate::Release, proxy: Option<String>) {
-        self.stop_traffic();
         let slot = self.session.clone();
+        let api_slot = self.api.clone();
+        let traffic_stop = self.traffic_stop.clone();
         self.spawn(move |tx| {
-            let r = (|| {
-                let _ = tx.send(Event::Notice(format!(
-                    "Downloading sboxrust {}…",
-                    release.version
-                )));
-                let bytes = sbox_core::selfupdate::download(&release, proxy.as_deref())
-                    .or_else(|_| sbox_core::selfupdate::download(&release, None))?;
-                // The core's files may be replaced: stop it (this also clears the system proxy).
-                if let Some(s) = slot.lock().unwrap().take() {
-                    s.stop();
-                }
-                sbox_core::selfupdate::install(&release, &bytes)
-            })()
-            .map_err(|e| format!("{e:#}"));
+            let r =
+                (|| {
+                    let _ = tx.send(Event::Notice(format!(
+                        "Downloading sboxrust {}…",
+                        release.version
+                    )));
+                    let bytes = sbox_core::selfupdate::download(&release, proxy.as_deref())
+                        .or_else(|e| match proxy {
+                            Some(_) => sbox_core::selfupdate::download(&release, None),
+                            None => Err(e),
+                        })?;
+                    // The core's files may be replaced: stop it (this also clears the system proxy).
+                    traffic_stop.store(true, Ordering::Relaxed);
+                    set_api(&api_slot, None);
+                    if let Some(s) = take_session(&slot) {
+                        s.stop();
+                        let _ = tx.send(Event::Stopped);
+                    }
+                    sbox_core::selfupdate::install(&release, &bytes)
+                })()
+                .map_err(|e| format!("{e:#}"));
             let _ = tx.send(Event::AppUpdated(r));
         });
     }
@@ -460,7 +520,7 @@ impl Backend {
                         Err(e)
                     }
                 })
-                .map_err(|e| e.to_string().lines().next().unwrap_or("failed").to_owned());
+                .map_err(|e| first_line(&format!("{e:#}")));
             let _ = tx.send(Event::LatestCore(r));
         });
     }
@@ -493,24 +553,19 @@ impl Backend {
     pub fn grant(&self, settings: &Settings) {
         let core = session::locate_core(settings, &self.data_dir);
         let managed = sbox_core::paths::managed_core(&self.data_dir);
+        let custom = !settings.core_path.trim().is_empty();
         self.spawn(move |tx| {
             let r = core
-                .and_then(|c| {
-                    // macOS: the core inside the app bundle may be read-only (and must stay intact), so a copy in
-                    // the data folder is made setuid instead; it is found before the bundled one.
-                    if cfg!(target_os = "macos") && c != managed {
-                        if let Some(dir) = managed.parent() {
-                            std::fs::create_dir_all(dir)?;
-                        }
-                        std::fs::copy(&c, &managed)?;
-                        return sbox_core::privilege::grant(&managed);
-                    }
-                    sbox_core::privilege::grant(&c)
-                })
+                .and_then(|c| sbox_core::privilege::grant_core(&c, &managed, custom))
+                .map(|_| ())
                 .map_err(|e| format!("{e:#}"));
             let _ = tx.send(Event::Granted(r));
         });
     }
+}
+
+fn first_line(s: &str) -> String {
+    s.lines().next().unwrap_or("failed").to_owned()
 }
 
 fn short_err(e: &anyhow::Error) -> String {

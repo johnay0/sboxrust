@@ -50,7 +50,9 @@ fn main() -> eframe::Result {
 
     // Leftovers of a previous self-update (renamed executables on Windows).
     sbox_core::selfupdate::cleanup();
-    let settings = sbox_core::settings::Settings::load(&data_dir);
+    // A core or a system proxy left behind by a copy that crashed or was killed.
+    let notices = sbox_core::session::recover(&data_dir);
+    let (settings, settings_error) = sbox_core::settings::Settings::load_checked(&data_dir);
     let (force_x11, can_hide) = window_backend();
     let hidden = (minimized || settings.start_minimized) && can_hide;
 
@@ -77,6 +79,9 @@ fn main() -> eframe::Result {
     }
     let startup = app::Startup {
         data_dir,
+        settings,
+        errors: settings_error.into_iter().collect(),
+        notices,
         connect,
         hidden,
         can_hide,

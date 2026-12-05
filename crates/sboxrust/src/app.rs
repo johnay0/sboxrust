@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
@@ -25,6 +25,11 @@ pub static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 /// How the app was started; decided in `main` before the window exists.
 pub struct Startup {
     pub data_dir: PathBuf,
+    pub settings: Settings,
+    /// Shown as errors once the window is up (e.g. settings that could not be read).
+    pub errors: Vec<String>,
+    /// Shown as notices (e.g. what was cleaned up after an earlier crash).
+    pub notices: Vec<String>,
     pub connect: bool,
     pub hidden: bool,
     /// The window can be hidden and shown again (false on native Wayland).
@@ -56,6 +61,8 @@ pub enum Dialog {
         name: String,
         url: String,
         hours: u32,
+        /// Empty: the User-Agent from Settings.
+        user_agent: String,
     },
     EditProfile {
         id: Option<u64>,
@@ -90,6 +97,10 @@ pub struct Toast {
 pub enum Action {
     Select(u64),
     SetHighlight(HashSet<u64>),
+    /// Adds or removes one profile from the selection (Ctrl-click).
+    Toggle(u64),
+    /// Adds one profile to the selection (Shift+↑/↓).
+    Extend(u64),
     Activate(u64),
     Test(Vec<u64>),
     Edit(u64),
@@ -112,6 +123,8 @@ pub struct App {
     pub tab: Tab,
     pub group: u64,
     pub highlight: HashSet<u64>,
+    /// Where a Shift-click range starts: the last row clicked or moved to with the keyboard.
+    pub select_anchor: Option<u64>,
     pub search: String,
     pub logs: VecDeque<String>,
     pub log_filter: String,
@@ -143,7 +156,24 @@ pub struct App {
     pub needs_restart: bool,
     pub dialog: Option<Dialog>,
     pub toasts: Vec<Toast>,
-    last_auto_update_check: Instant,
+    /// `None` until the first check (an `Instant` can't be put an hour back on Windows shortly after boot).
+    last_auto_update_check: Option<Instant>,
+    /// Subscriptions whose last automatic update failed: when to try again, and how many failures in a row.
+    sub_retry: HashMap<u64, (Instant, u32)>,
+    /// The privileges dialog's "Grant and connect" was used: connect once granted.
+    pub connect_after_grant: bool,
+    /// The connection was up when the app update started: the new version reconnects.
+    update_was_running: bool,
+    /// The settings the connection in progress was started with, to apply what changed meanwhile.
+    connect_snapshot: Option<Settings>,
+    /// Settings were edited and not saved yet (saved shortly after the last change, not on every keystroke).
+    settings_dirty: Option<Instant>,
+    /// The custom core path whose version was last asked for.
+    queried_core_path: String,
+    /// Why the last connection attempt failed, shown until dismissed or connected.
+    pub last_connect_error: Option<String>,
+    /// Something needs the user (a dialog, a failed connect) while the window is in the tray: show it.
+    reveal: bool,
     applied_theme: Option<Theme>,
     pending_connect: bool,
     pub sort: SortBy,
@@ -170,6 +200,9 @@ impl App {
     pub fn new(cc: &eframe::CreationContext, startup: Startup) -> Self {
         let Startup {
             data_dir,
+            settings,
+            errors,
+            notices,
             connect,
             hidden,
             can_hide,
@@ -181,14 +214,27 @@ impl App {
             let (tx, ctx) = (cmd_tx.clone(), cc.egui_ctx.clone());
             primary.serve(move || crate::tray::send(&tx, &ctx, TrayCmd::Show));
         }
+        // SIGTERM, SIGINT and SIGHUP (logout, `kill`, closing the terminal) quit like the tray's Quit, so the
+        // core is stopped and the system proxy cleared.
+        {
+            let (tx, ctx) = (cmd_tx.clone(), cc.egui_ctx.clone());
+            let _ = ctrlc::set_handler(move || crate::tray::send(&tx, &ctx, TrayCmd::Quit));
+        }
         let tray = Tray::new(&cc.egui_ctx, cmd_tx.clone());
-        let settings = Settings::load(&data_dir);
+        let mut errors = errors;
         let store = match Store::load(&data_dir) {
             Ok(s) => s,
             Err(e) => {
-                log::error!("profiles.json: {e:#}");
                 let backup = data_dir.join(format!("profiles.broken-{}.json", now_secs()));
-                let _ = std::fs::rename(data_dir.join("profiles.json"), &backup);
+                let moved = std::fs::rename(data_dir.join("profiles.json"), &backup).is_ok();
+                errors.push(format!(
+                    "profiles.json could not be read ({e:#}), so the profile list starts empty{}",
+                    if moved {
+                        format!("; the file was moved to {}", backup.display())
+                    } else {
+                        String::new()
+                    }
+                ));
                 Store::load(&data_dir).unwrap_or_default()
             }
         };
@@ -199,14 +245,29 @@ impl App {
         };
         let backend = Backend::new(cc.egui_ctx.clone(), data_dir.clone());
         backend.query_core_version(&settings);
+        let queried_core_path = settings.core_path.clone();
+        // The profile list's sort order and the tab are remembered by eframe, next to the window size.
+        let stored = |key: &str| cc.storage.and_then(|s| s.get_string(key));
+        let sort = match stored("sort").as_deref() {
+            Some("name") => SortBy::Name,
+            Some("latency") => SortBy::Latency,
+            _ => SortBy::None,
+        };
+        let tab = match stored("tab").as_deref() {
+            Some("connections") => Tab::Connections,
+            Some("logs") => Tab::Logs,
+            Some("settings") => Tab::Settings,
+            _ => Tab::Profiles,
+        };
         let mut app = Self {
             backend,
             data_dir,
             settings,
             store,
-            tab: Tab::Profiles,
+            tab,
             group,
             highlight: HashSet::new(),
+            select_anchor: None,
             search: String::new(),
             logs: VecDeque::new(),
             log_filter: String::new(),
@@ -236,10 +297,18 @@ impl App {
             needs_restart: false,
             dialog: None,
             toasts: Vec::new(),
-            last_auto_update_check: Instant::now() - Duration::from_secs(3600),
+            last_auto_update_check: None,
+            sub_retry: HashMap::new(),
+            connect_after_grant: false,
+            update_was_running: false,
+            connect_snapshot: None,
+            settings_dirty: None,
+            queried_core_path,
+            last_connect_error: None,
+            reveal: false,
             applied_theme: None,
             pending_connect: false,
-            sort: SortBy::None,
+            sort,
             countries_edit: None,
             tray,
             _cmd_tx: cmd_tx,
@@ -253,6 +322,13 @@ impl App {
         if hidden && app.tray_usable() {
             app.hide_after_first_frame = true;
             cc.egui_ctx.request_repaint();
+        }
+        for n in notices {
+            app.push_log(format!("[sboxrust] {n}"));
+            app.notice(n);
+        }
+        for e in errors {
+            app.error(e);
         }
         if connect || app.settings.connect_on_start {
             app.connect();
@@ -343,6 +419,7 @@ impl App {
             return;
         }
         self.updating_app = true;
+        self.update_was_running = self.status == Status::Running;
         let proxy = self.mixed_proxy_url();
         self.backend.update_app(release, proxy);
     }
@@ -372,6 +449,7 @@ impl App {
             return;
         };
         self.core_busy = true;
+        // Not connected (checked above), so there is no proxy to go through.
         self.backend.install_core(version, target, None);
     }
 
@@ -395,7 +473,7 @@ impl App {
         });
     }
 
-    fn push_log(&mut self, line: String) {
+    pub fn push_log(&mut self, line: String) {
         if self.logs.len() >= MAX_LOG_LINES {
             self.logs.pop_front();
         }
@@ -416,9 +494,9 @@ impl App {
         }
     }
 
-    /// Called by the settings view after any change.
+    /// Called by the settings view after any change. The file is written a moment after the last change.
     pub fn settings_changed(&mut self, needs_restart: bool) {
-        self.save_settings();
+        self.settings_dirty = Some(Instant::now());
         self.rule_set_attempted = false;
         if needs_restart && self.status == Status::Running {
             self.needs_restart = true;
@@ -433,25 +511,30 @@ impl App {
     // ---------- connection ----------
 
     pub fn connect(&mut self) {
-        let Some(sel) = self
+        let sel = match self
             .store
             .selected
             .filter(|s| self.store.profile(*s).is_some())
-        else {
-            // Nothing selected: take the highlighted or first profile of the current group.
-            let first = self
-                .highlight
-                .iter()
-                .next()
-                .copied()
-                .or_else(|| self.store.in_group(self.group).next().map(|p| p.id));
-            match first {
-                Some(id) => {
-                    self.store.selected = Some(id);
-                    self.save_store();
-                    return self.connect();
-                }
-                None => return self.error("Import or add a profile first"),
+        {
+            Some(sel) => sel,
+            None => {
+                // Nothing selected: take a highlighted profile (that still exists) or the group's first.
+                let first = self
+                    .store
+                    .in_group(self.group)
+                    .find(|p| self.highlight.contains(&p.id))
+                    .or_else(|| self.store.in_group(self.group).next())
+                    .map(|p| p.id);
+                let Some(id) = first else {
+                    self.error("Import or add a profile first");
+                    if self.window_hidden {
+                        self.reveal = true;
+                    }
+                    return;
+                };
+                self.store.selected = Some(id);
+                self.save_store();
+                id
             }
         };
         // Rule sets that are not downloaded yet: try directly first, then connect.
@@ -471,6 +554,7 @@ impl App {
         }
         self.status = Status::Connecting;
         self.needs_restart = false;
+        self.connect_snapshot = Some(self.settings.clone());
         self.backend
             .connect(self.settings.clone(), self.store.clone(), sel);
     }
@@ -500,19 +584,8 @@ impl App {
         self.store.selected = Some(id);
         self.save_store();
         match self.status {
-            Status::Running => {
-                if self.backend.switch(id) {
-                    self.running_profile = Some(id);
-                    let name = self
-                        .store
-                        .profile(id)
-                        .map(|p| p.name.clone())
-                        .unwrap_or_default();
-                    self.notice(format!("Switched to {name}"));
-                } else {
-                    self.connect();
-                }
-            }
+            // Answered by `Event::Switched`.
+            Status::Running => self.backend.switch(id),
             Status::Stopped => self.connect(),
             Status::Connecting => {}
         }
@@ -554,13 +627,14 @@ impl App {
         } else {
             None
         };
+        let user_agent = if g.user_agent.trim().is_empty() {
+            self.settings.subscription_user_agent.clone()
+        } else {
+            g.user_agent.trim().to_owned()
+        };
         self.updating_groups.insert(id);
-        self.backend.update_subscription(
-            id,
-            g.url.clone(),
-            self.settings.subscription_user_agent.clone(),
-            proxy,
-        );
+        self.backend
+            .update_subscription(id, g.url.clone(), user_agent, proxy);
     }
 
     pub fn import_text(&mut self, text: &str) -> bool {
@@ -582,36 +656,42 @@ impl App {
             Some(g) if g.url.is_empty() => g.id,
             _ => DEFAULT_GROUP,
         };
-        let n = r.profiles.len();
-        let ids = self.store.add_profiles(group, r.profiles);
+        let (fresh, duplicates) = self.store.without_duplicates(group, r.profiles);
+        let n = fresh.len();
+        let ids = self.store.add_profiles(group, fresh);
         self.group = group;
         self.save_store();
-        let skipped = if r.errors.is_empty() {
-            String::new()
-        } else {
-            format!(", {} skipped (see Logs)", r.errors.len())
-        };
-        self.notice(format!("Imported {n} profile(s){skipped}"));
+        let mut extra = String::new();
+        if duplicates > 0 {
+            extra += &format!(", {duplicates} already there");
+        }
+        if !r.errors.is_empty() {
+            extra += &format!(", {} skipped (see Logs)", r.errors.len());
+        }
+        self.notice(format!("Imported {n} profile(s){extra}"));
         self.highlight = ids.into_iter().collect();
         true
     }
 
+    /// Pasted or clipboard text: a lone subscription URL opens the subscription dialog, anything else is imported.
+    pub fn import_pasted(&mut self, text: &str) {
+        let t = text.trim();
+        if is_subscription_url(t) {
+            self.dialog = Some(Dialog::Subscription {
+                id: None,
+                name: String::new(),
+                url: t.to_owned(),
+                hours: DEFAULT_SUB_HOURS,
+                user_agent: String::new(),
+            });
+        } else {
+            self.import_text(text);
+        }
+    }
+
     pub fn import_clipboard(&mut self) {
         match arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
-            Ok(text) => {
-                let t = text.trim();
-                if is_subscription_url(t) {
-                    // A bare URL is a subscription.
-                    self.dialog = Some(Dialog::Subscription {
-                        id: None,
-                        name: String::new(),
-                        url: t.to_owned(),
-                        hours: 12,
-                    });
-                } else {
-                    self.import_text(&text);
-                }
-            }
+            Ok(text) => self.import_pasted(&text),
             Err(e) => self.error(format!("clipboard: {e}")),
         }
     }
@@ -634,6 +714,7 @@ impl App {
                     match r {
                         Ok(info) => {
                             self.status = Status::Running;
+                            self.last_connect_error = None;
                             self.running_included = info.included;
                             self.running_profile = Some(info.selected);
                             self.connected_at = Some(Instant::now());
@@ -648,6 +729,10 @@ impl App {
                             if let Some(reason) = info.fallback_reason {
                                 self.error(format!("Some profiles in this group are invalid for sing-box; running the selected one alone. {reason}"));
                             }
+                            for w in info.warnings {
+                                self.error(w);
+                            }
+                            self.apply_changes_made_while_connecting();
                             if !info.missing_rule_sets.is_empty() && !self.rule_sets_busy {
                                 // Direct download failed earlier; retry through the proxy, then reconnect.
                                 self.rule_sets_busy = true;
@@ -662,11 +747,22 @@ impl App {
                         }
                         Err(ConnectError::NeedPrivileges) => {
                             self.status = Status::Stopped;
+                            self.connect_snapshot = None;
                             self.dialog = Some(Dialog::Privileges);
+                            self.reveal = true;
                         }
                         Err(ConnectError::Other(e)) => {
                             self.status = Status::Stopped;
-                            self.error(format!("Connect failed: {e}"));
+                            self.connect_snapshot = None;
+                            let first = e.lines().next().unwrap_or_default().to_owned();
+                            self.push_log(format!("[sboxrust] ERROR Connect failed: {e}"));
+                            self.toasts.push(Toast {
+                                text: format!("Connect failed: {first}"),
+                                error: true,
+                                until: Instant::now() + Duration::from_secs(8),
+                            });
+                            self.last_connect_error = Some(e);
+                            self.reveal = true;
                         }
                     }
                 }
@@ -679,14 +775,20 @@ impl App {
                     self.connections = None;
                     self.needs_restart = false;
                 }
-                Event::CoreExited(code) => {
+                Event::CoreExited(code, detail) => {
                     self.status = Status::Stopped;
+                    self.running_included.clear();
                     self.running_profile = None;
                     self.connected_at = None;
                     self.traffic = Traffic::default();
+                    self.connections = None;
                     self.error(format!(
                         "sing-box exited unexpectedly (code {code}); see Logs"
                     ));
+                    if !detail.is_empty() {
+                        self.last_connect_error =
+                            Some(format!("sing-box exited with code {code}:\n{detail}"));
+                    }
                 }
                 Event::Traffic(t) => {
                     self.traffic = t;
@@ -705,12 +807,37 @@ impl App {
                         self.latency_err.insert(id, e);
                     }
                 }
-                Event::LatencyDone => {
-                    self.testing.clear();
+                Event::LatencyDone(ids) => {
+                    for id in ids {
+                        self.testing.remove(&id);
+                    }
                     self.save_store();
                 }
+                Event::Switched { id, result } => match result {
+                    Ok(true) => {
+                        self.running_profile = Some(id);
+                        let name = self
+                            .store
+                            .profile(id)
+                            .map(|p| p.name.clone())
+                            .unwrap_or_default();
+                        self.notice(format!("Switched to {name}"));
+                    }
+                    // Not in the running config: restart with it (if it is still the one wanted).
+                    Ok(false) => {
+                        if self.status == Status::Running && self.store.selected == Some(id) {
+                            self.connect();
+                        }
+                    }
+                    Err(e) => self.error(format!("switch failed: {e}")),
+                },
                 Event::SubUpdated { group, result } => {
                     self.updating_groups.remove(&group);
+                    // Deleted while it was downloading.
+                    if self.store.group(group).is_none() {
+                        self.sub_retry.remove(&group);
+                        continue;
+                    }
                     match result {
                         Ok(r) => {
                             let n = r.profiles.len();
@@ -718,15 +845,30 @@ impl App {
                                 self.push_log(format!("[sboxrust] subscription skipped: {e}"));
                             }
                             if n == 0 {
+                                let why = r
+                                    .errors
+                                    .first()
+                                    .map(|e| format!(": {e}"))
+                                    .unwrap_or_default();
                                 self.error(format!(
-                                    "Subscription returned no usable profiles ({} skipped)",
+                                    "Subscription returned no usable profiles ({} skipped){why}",
                                     r.errors.len()
                                 ));
+                                self.subscription_failed(group);
                                 continue;
                             }
+                            self.sub_retry.remove(&group);
                             self.store.replace_group_profiles(group, r.profiles);
                             if let Some(g) = self.store.group_mut(group) {
                                 g.info = r.info;
+                                // The provider's suggested interval, on the first update of a group that still
+                                // has the default one.
+                                if g.updated_at == 0
+                                    && g.auto_update_hours == DEFAULT_SUB_HOURS
+                                    && let Some(h) = r.update_interval_hours.filter(|h| *h > 0)
+                                {
+                                    g.auto_update_hours = h.min(24 * 7);
+                                }
                                 g.updated_at = now_secs();
                                 if let Some(t) = r.title
                                     && (g.name.is_empty() || g.name == "Subscription")
@@ -737,7 +879,10 @@ impl App {
                             self.save_store();
                             self.notice(format!("Subscription updated: {n} profiles"));
                         }
-                        Err(e) => self.error(format!("Subscription update failed: {e}")),
+                        Err(e) => {
+                            self.error(format!("Subscription update failed: {e}"));
+                            self.subscription_failed(group);
+                        }
                     }
                 }
                 Event::Connections(c) => self.connections = Some(c),
@@ -765,9 +910,11 @@ impl App {
                     self.updating_app = false;
                     match r {
                         Ok(relaunch) => {
-                            // Start the new version (it waits for this one to exit), reconnecting if we were.
-                            let mut args = vec!["--wait-previous"];
-                            if self.status == Status::Running {
+                            // Start the new version (it waits for this one to exit) on the same data folder,
+                            // reconnecting if we were connected.
+                            let data_dir = self.data_dir.to_string_lossy().into_owned();
+                            let mut args = vec!["--wait-previous", "--data-dir", data_dir.as_str()];
+                            if self.update_was_running {
                                 args.push("--connect");
                             }
                             match relaunch.spawn(&args) {
@@ -777,10 +924,8 @@ impl App {
                                 )),
                             }
                         }
-                        Err(e) => {
-                            self.status = Status::Stopped;
-                            self.error(format!("Update failed: {e}"));
-                        }
+                        // The connection is only stopped once the download is verified (`Event::Stopped`).
+                        Err(e) => self.error(format!("Update failed: {e}")),
                     }
                 }
                 Event::RuleSetsDownloaded { errors, reconnect } => {
@@ -807,9 +952,16 @@ impl App {
                     Ok(()) => {
                         self.notice("Privileges granted");
                         self.backend.query_core_version(&self.settings);
-                        self.connect();
+                        if std::mem::take(&mut self.connect_after_grant)
+                            && self.status == Status::Stopped
+                        {
+                            self.connect();
+                        }
                     }
-                    Err(e) => self.error(e),
+                    Err(e) => {
+                        self.connect_after_grant = false;
+                        self.error(e);
+                    }
                 },
                 Event::Notice(n) => self.notice(n),
                 Event::Error(e) => self.error(e),
@@ -819,16 +971,89 @@ impl App {
         let _ = ctx;
     }
 
+    /// A subscription's automatic update failed: wait before trying again, longer after each failure in a row
+    /// (5 minutes, then 10, 20…, at most the group's own interval or a day).
+    fn subscription_failed(&mut self, group: u64) {
+        let failures = self.sub_retry.get(&group).map_or(0, |(_, n)| *n) + 1;
+        let cap = u64::from(
+            self.store
+                .group(group)
+                .map_or(24, |g| g.auto_update_hours.clamp(1, 24)),
+        ) * 3600;
+        let wait = (300u64 << (failures - 1).min(10)).min(cap);
+        self.sub_retry.insert(
+            group,
+            (Instant::now() + Duration::from_secs(wait), failures),
+        );
+    }
+
+    /// Settings changed while the connection was being set up are applied now that it is up.
+    fn apply_changes_made_while_connecting(&mut self) {
+        let Some(snap) = self.connect_snapshot.take() else {
+            return;
+        };
+        if snap.tun != self.settings.tun {
+            self.connect();
+            return;
+        }
+        if snap.system_proxy != self.settings.system_proxy {
+            self.backend.set_system_proxy(self.settings.system_proxy);
+        }
+        if snap.mode != self.settings.mode {
+            self.backend.set_mode(self.settings.mode.clash_name());
+        }
+        if views::settings::needs_restart(&snap, &self.settings) {
+            self.needs_restart = true;
+        }
+    }
+
+    /// Writes edited settings once the user paused (not on every keystroke or drag step).
+    fn flush_settings(&mut self, ctx: &egui::Context, force: bool) {
+        let Some(t) = self.settings_dirty else {
+            return;
+        };
+        let idle =
+            t.elapsed() >= Duration::from_millis(700) && !ctx.input(|i| i.pointer.any_down());
+        if !(force || idle) {
+            ctx.request_repaint_after(Duration::from_millis(300));
+            return;
+        }
+        self.settings_dirty = None;
+        self.save_settings();
+        if self.settings.core_path != self.queried_core_path {
+            self.queried_core_path = self.settings.core_path.clone();
+            self.backend.query_core_version(&self.settings);
+        }
+    }
+
+    /// Keeps the selection to profiles that exist and are shown in the current group.
+    fn prune_highlight(&mut self) {
+        if self.highlight.is_empty() {
+            return;
+        }
+        // Only rows on screen stay selected, so Delete never removes a profile hidden by the group or filter.
+        let group = self.group;
+        let store = &self.store;
+        let q = self.search.to_lowercase();
+        self.highlight.retain(|id| {
+            store
+                .profile(*id)
+                .is_some_and(|p| p.group == group && crate::views::profiles::matches_filter(p, &q))
+        });
+    }
+
     fn periodic(&mut self, ctx: &egui::Context) {
         if self.status == Status::Running {
             ctx.request_repaint_after(Duration::from_secs(1));
             if self.tab == Tab::Connections
+                && !self.window_hidden
                 && self.last_conn_poll.elapsed() > Duration::from_secs(1)
             {
                 self.last_conn_poll = Instant::now();
                 self.backend.poll_connections();
             }
         }
+        self.flush_settings(ctx, false);
         if self.settings.check_updates
             && !self.checking_latest
             && self
@@ -837,15 +1062,20 @@ impl App {
         {
             self.check_latest_core();
         }
-        if self.last_auto_update_check.elapsed() > Duration::from_secs(60) {
-            self.last_auto_update_check = Instant::now();
+        if self
+            .last_auto_update_check
+            .is_none_or(|t| t.elapsed() > Duration::from_secs(60))
+        {
+            self.last_auto_update_check = Some(Instant::now());
             let now = now_secs();
+            let now_i = Instant::now();
             let due: Vec<u64> = self
                 .store
                 .groups
                 .iter()
                 .filter(|g| !g.url.is_empty() && g.auto_update_hours > 0)
                 .filter(|g| g.updated_at + u64::from(g.auto_update_hours) * 3600 <= now)
+                .filter(|g| self.sub_retry.get(&g.id).is_none_or(|(at, _)| *at <= now_i))
                 .map(|g| g.id)
                 .collect();
             for id in due {
@@ -876,8 +1106,19 @@ impl App {
                 Action::Select(id) => {
                     self.highlight.clear();
                     self.highlight.insert(id);
+                    self.select_anchor = Some(id);
                 }
                 Action::SetHighlight(set) => self.highlight = set,
+                Action::Toggle(id) => {
+                    if !self.highlight.remove(&id) {
+                        self.highlight.insert(id);
+                    }
+                    self.select_anchor = Some(id);
+                }
+                Action::Extend(id) => {
+                    self.highlight.insert(id);
+                    self.select_anchor = Some(id);
+                }
                 Action::Activate(id) => self.activate(id),
                 Action::Test(ids) => self.test_profiles(ids),
                 Action::Edit(id) => {
@@ -931,6 +1172,7 @@ impl App {
                             name: g.name.clone(),
                             url: g.url.clone(),
                             hours: g.auto_update_hours,
+                            user_agent: g.user_agent.clone(),
                         });
                     }
                 }
@@ -959,6 +1201,7 @@ impl App {
                             p.group = group;
                         }
                     }
+                    self.highlight.clear();
                     self.save_store();
                 }
             }
@@ -1014,6 +1257,14 @@ impl App {
                             human_bytes(self.total_up),
                             human_bytes(self.total_down)
                         ));
+                    }
+                    (Status::Running, None) => {
+                        ui.label(
+                            RichText::new("● Connected")
+                                .strong()
+                                .color(Color32::from_rgb(76, 175, 80)),
+                        );
+                        ui.weak("The profile in use was removed; it stays connected until you disconnect.");
                     }
                     (Status::Connecting, _) => {
                         ui.label("Working…");
@@ -1090,6 +1341,37 @@ impl App {
                 }
             });
         }
+        if let Some(err) = self.last_connect_error.clone() {
+            let mut dismiss = false;
+            egui::Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(198, 40, 40, 28))
+                .inner_margin(6.0)
+                .corner_radius(4.0)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.colored_label(Color32::from_rgb(229, 115, 115), "Connect failed");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Dismiss").clicked() {
+                                dismiss = true;
+                            }
+                            if ui.small_button("Copy").clicked() {
+                                ui.ctx().copy_text(err.clone());
+                            }
+                            if ui.small_button("Logs").clicked() {
+                                self.tab = Tab::Logs;
+                            }
+                        });
+                    });
+                    egui::ScrollArea::vertical()
+                        .max_height(90.0)
+                        .show(ui, |ui| {
+                            ui.add(egui::Label::new(RichText::new(&err).monospace()).wrap());
+                        });
+                });
+            if dismiss {
+                self.last_connect_error = None;
+            }
+        }
         ui.add_space(4.0);
     }
 
@@ -1118,7 +1400,8 @@ impl App {
                 i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))),
             )
         });
-        if connect {
+        // Not while a dialog is open or a text field is being edited (Ctrl+Enter there is typing).
+        if connect && self.dialog.is_none() && !ctx.egui_wants_keyboard_input() {
             self.toggle_connection();
         }
         // Ctrl+V outside a text field imports from the clipboard.
@@ -1127,15 +1410,15 @@ impl App {
             && self.tab == Tab::Profiles
             && !ctx.egui_wants_keyboard_input()
         {
-            ctx.input(|i| {
-                for e in &i.events {
-                    if let egui::Event::Paste(t) = e {
-                        return Some(t.clone());
-                    }
-                }
-                None
-            })
-            .map(|t| self.import_text(&t));
+            let pasted = ctx.input(|i| {
+                i.events.iter().find_map(|e| match e {
+                    egui::Event::Paste(t) => Some(t.clone()),
+                    _ => None,
+                })
+            });
+            if let Some(t) = pasted {
+                self.import_pasted(&t);
+            }
         }
     }
 
@@ -1163,20 +1446,10 @@ impl App {
     }
 }
 
-/// A single http(s) URL with a path and no credentials: a subscription, not an HTTP proxy link.
-pub fn is_subscription_url(t: &str) -> bool {
-    let Some(rest) = t
-        .strip_prefix("https://")
-        .or_else(|| t.strip_prefix("http://"))
-    else {
-        return false;
-    };
-    !t.contains(char::is_whitespace)
-        && !rest.split('/').next().unwrap_or("").contains('@')
-        && rest
-            .split_once('/')
-            .is_some_and(|(_, path)| !path.is_empty())
-}
+pub use sbox_core::sub::is_subscription_url;
+
+/// Auto-update interval a new subscription starts with.
+pub const DEFAULT_SUB_HOURS: u32 = 12;
 
 pub fn fmt_duration(d: Duration) -> String {
     let s = d.as_secs();
@@ -1190,6 +1463,32 @@ impl eframe::App for App {
         self.handle_events(ctx);
         self.periodic(ctx);
         self.handle_commands(ctx);
+        self.prune_highlight();
+        if std::mem::take(&mut self.reveal) && self.window_hidden {
+            self.show_window(ctx);
+        }
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        storage.set_string(
+            "sort",
+            match self.sort {
+                SortBy::None => "none",
+                SortBy::Name => "name",
+                SortBy::Latency => "latency",
+            }
+            .into(),
+        );
+        storage.set_string(
+            "tab",
+            match self.tab {
+                Tab::Profiles => "profiles",
+                Tab::Connections => "connections",
+                Tab::Logs => "logs",
+                Tab::Settings => "settings",
+            }
+            .into(),
+        );
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -1234,6 +1533,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Stops the session, any core still starting and any test core, and clears the system proxy.
         self.backend.shutdown();
         let _ = self.store.save();
         let _ = self.settings.save(&self.data_dir);

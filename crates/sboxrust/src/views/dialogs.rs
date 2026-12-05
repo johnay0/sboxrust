@@ -20,7 +20,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             name,
             url,
             hours,
-        } => subscription(app, ctx, *id, name, url, hours),
+            user_agent,
+        } => subscription(app, ctx, *id, name, url, hours, user_agent),
         Dialog::EditProfile {
             id,
             name,
@@ -30,11 +31,22 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         } => edit_profile(app, ctx, *id, name, json, extra, error),
         Dialog::ConfirmDelete { ids } => {
             let ids = ids.clone();
-            confirm(ctx, &format!("Delete {} profile(s)?", ids.len()), || {
-                app.store.remove_profiles(&ids);
-                app.highlight.retain(|h| !ids.contains(h));
-                app.save_store();
-            })
+            let in_use = app.status == crate::app::Status::Running
+                && app.running_profile.is_some_and(|p| ids.contains(&p));
+            let note = if in_use {
+                "\n\nOne of them is in use; the connection stays up until you disconnect."
+            } else {
+                ""
+            };
+            confirm(
+                ctx,
+                &format!("Delete {} profile(s)?{note}", ids.len()),
+                || {
+                    app.store.remove_profiles(&ids);
+                    app.highlight.retain(|h| !ids.contains(h));
+                    app.save_store();
+                },
+            )
         }
         Dialog::ConfirmDeleteGroup { id } => {
             let id = *id;
@@ -43,9 +55,19 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 .group(id)
                 .map(|g| g.name.clone())
                 .unwrap_or_default();
+            let in_use = app.status == crate::app::Status::Running
+                && app
+                    .running_profile
+                    .and_then(|p| app.store.profile(p))
+                    .is_some_and(|p| p.group == id);
+            let note = if in_use {
+                "\n\nIt holds the profile in use; the connection stays up until you disconnect."
+            } else {
+                ""
+            };
             confirm(
                 ctx,
-                &format!("Delete group \"{name}\" and its profiles?"),
+                &format!("Delete group \"{name}\" and its profiles?{note}"),
                 || {
                     app.store.remove_group(id);
                     if app.group == id {
@@ -86,6 +108,22 @@ fn modal(
     }
 }
 
+/// A modal with text the user types: Escape or a click beside it doesn't close it (and lose the text); only its
+/// own buttons do.
+fn form_modal(
+    ctx: &egui::Context,
+    id: &str,
+    width: f32,
+    content: impl FnOnce(&mut egui::Ui) -> Outcome,
+) -> Outcome {
+    egui::Modal::new(egui::Id::unique(id))
+        .show(ctx, |ui| {
+            ui.set_width(width);
+            content(ui)
+        })
+        .inner
+}
+
 fn buttons(ui: &mut egui::Ui, ok: &str, ok_enabled: bool) -> (bool, bool) {
     let mut res = (false, false);
     ui.add_space(8.0);
@@ -117,7 +155,7 @@ fn import(app: &mut App, ctx: &egui::Context, text: &mut String) -> Outcome {
     let mut result = Outcome::Keep;
     let mut do_import = None;
     let mut as_sub = None;
-    modal(ctx, "import", 620.0, |ui| {
+    form_modal(ctx, "import", 620.0, |ui| {
         ui.heading("Import");
         ui.label("Paste share links (one per line), base64 subscription content, Clash YAML or sing-box JSON — or a subscription URL.");
         egui::ScrollArea::vertical()
@@ -160,7 +198,8 @@ fn import(app: &mut App, ctx: &egui::Context, text: &mut String) -> Outcome {
             id: None,
             name: String::new(),
             url,
-            hours: 12,
+            hours: crate::app::DEFAULT_SUB_HOURS,
+            user_agent: String::new(),
         });
         result = Outcome::Close;
     }
@@ -174,8 +213,10 @@ fn subscription(
     name: &mut String,
     url: &mut String,
     hours: &mut u32,
+    user_agent: &mut String,
 ) -> Outcome {
-    modal(ctx, "sub", 520.0, |ui| {
+    let default_ua = app.settings.subscription_user_agent.clone();
+    form_modal(ctx, "sub", 520.0, |ui| {
         ui.heading(if id.is_some() {
             "Edit group"
         } else {
@@ -205,6 +246,14 @@ fn subscription(
                     ui.weak("0 = manual");
                 });
                 ui.end_row();
+                ui.label("User-Agent");
+                ui.add(
+                    egui::TextEdit::singleline(user_agent)
+                        .hint_text(default_ua.as_str())
+                        .desired_width(360.0),
+                )
+                .on_hover_text("Some providers send a different format or node list depending on the User-Agent. Empty: the one in Settings → Core.");
+                ui.end_row();
             });
         let valid = url.trim().is_empty()
             || url.trim().starts_with("http://")
@@ -227,6 +276,7 @@ fn subscription(
                         g.name = n;
                         g.url = u.clone();
                         g.auto_update_hours = *hours;
+                        g.user_agent = user_agent.trim().to_owned();
                     }
                     gid
                 }
@@ -234,6 +284,7 @@ fn subscription(
                     let gid = app.store.add_group(&n, &u);
                     if let Some(g) = app.store.group_mut(gid) {
                         g.auto_update_hours = *hours;
+                        g.user_agent = user_agent.trim().to_owned();
                     }
                     gid
                 }
@@ -263,7 +314,7 @@ fn edit_profile(
     extra: &mut String,
     error: &mut String,
 ) -> Outcome {
-    modal(ctx, "edit", 680.0, |ui| {
+    form_modal(ctx, "edit", 680.0, |ui| {
         ui.heading(if id.is_some() {
             "Edit profile"
         } else {
@@ -438,10 +489,13 @@ fn privileges(app: &mut App, ctx: &egui::Context) -> Outcome {
         ui.horizontal(|ui| {
             if cfg!(windows) {
                 if ui.button("Restart as administrator").clicked() {
-                    crate::views::settings::restart_elevated(ui.ctx());
+                    if let Err(e) = crate::views::settings::restart_elevated(ui.ctx()) {
+                        app.error(e);
+                    }
                     out = Outcome::Close;
                 }
             } else if ui.button("Grant and connect").clicked() {
+                app.connect_after_grant = true;
                 app.backend.grant(&app.settings);
                 out = Outcome::Close;
             }

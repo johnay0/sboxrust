@@ -66,8 +66,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     Ok(_) => {
                         ui.label("not granted");
                         if cfg!(windows) {
-                            if ui.button("Restart as administrator").clicked() {
-                                restart_elevated(ui.ctx());
+                            if ui.button("Restart as administrator").clicked()
+                                && let Err(e) = restart_elevated(ui.ctx())
+                            {
+                                app.error(e);
                             }
                         } else if ui.button("Grant…").on_hover_text(sbox_core::privilege::grant_description()).clicked() {
                             app.backend.grant(&app.settings);
@@ -130,7 +132,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         });
         ui.add_space(6.0);
         ui.label(RichText::new("Custom rules").strong());
-        ui.weak("One per line: example.com (and subdomains), full:host, keyword:x, regex:x, 1.2.3.0/24, process:name, port:443, geosite:netflix, geoip:us");
+        ui.weak("One per line: example.com (and subdomains), full:host, keyword:x, regex:x, 1.2.3.0/24, process:name or process:/path/to/app, port:443 or port:8000-9000, geosite:netflix, geoip:us. # starts a comment.");
         ui.columns(3, |cols| {
             for (ui, (label, text)) in cols.iter_mut().zip([
                 ("Proxy", &mut app.settings.proxy_rules),
@@ -139,6 +141,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             ]) {
                 ui.label(label);
                 ui.add(egui::TextEdit::multiline(text).code_editor().desired_rows(6).desired_width(f32::INFINITY));
+                // Lines sing-box would never match are ignored; say which.
+                for p in sbox_core::config::rule_line_problems(text).iter().take(5) {
+                    ui.colored_label(egui::Color32::from_rgb(229, 115, 115), format!("Ignored {p}"));
+                }
             }
         });
         ui.horizontal(|ui| {
@@ -189,7 +195,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     let busy = app.core_busy;
                     let running = app.status == Status::Running;
                     let enabled = !busy && !running;
-                    let hint = if running { "Disconnect first" } else { "Download into the data folder" };
+                    let hint = if running {
+                        "Disconnect first".to_owned()
+                    } else {
+                        core_install_hint(app)
+                    };
+                    let hint = hint.as_str();
                     if ui
                         .add_enabled(enabled, egui::Button::new(format!("Install {}", sbox_core::SING_BOX_VERSION)))
                         .on_hover_text(hint)
@@ -311,7 +322,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
-fn needs_restart(a: &Settings, b: &Settings) -> bool {
+pub fn needs_restart(a: &Settings, b: &Settings) -> bool {
     let strip = |s: &Settings| {
         let mut s = s.clone();
         s.theme = Theme::System;
@@ -338,7 +349,8 @@ fn section(ui: &mut egui::Ui, title: &str) {
     ui.separator();
 }
 
-pub fn restart_elevated(ctx: &egui::Context) {
+/// Restarts sboxrust as administrator (Windows). The error says why it didn't (e.g. the UAC prompt was declined).
+pub fn restart_elevated(ctx: &egui::Context) -> Result<(), String> {
     let mut args: Vec<String> = std::env::args()
         .skip(1)
         .filter(|a| a != "--connect" && a != "--wait-previous")
@@ -349,9 +361,10 @@ pub fn restart_elevated(ctx: &egui::Context) {
     match sbox_core::privilege::relaunch_elevated(&args) {
         Ok(()) => {
             crate::app::QUIT_REQUESTED.store(true, std::sync::atomic::Ordering::Relaxed);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close)
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            Ok(())
         }
-        Err(e) => log::error!("{e:#}"),
+        Err(e) => Err(format!("Restarting as administrator failed: {e:#}")),
     }
 }
 
@@ -364,4 +377,25 @@ pub fn open_path(p: &std::path::Path) {
         "xdg-open"
     };
     let _ = std::process::Command::new(cmd).arg(p).spawn();
+}
+
+/// Where an install or update of the core goes, for button tooltips.
+pub fn core_install_hint(app: &crate::app::App) -> String {
+    let in_use = app.core_version.as_ref().and_then(|r| r.as_ref().ok());
+    match sbox_core::paths::core_update_target(
+        in_use.map(|i| i.path.as_path()),
+        &app.settings.core_path,
+        &app.data_dir,
+    ) {
+        Some(sbox_core::paths::CoreTarget::Dir(d)) => {
+            format!("Download sing-box into {}", d.display())
+        }
+        Some(sbox_core::paths::CoreTarget::Privileged(d)) => {
+            format!(
+                "Download sing-box into {} (asks for your password)",
+                d.display()
+            )
+        }
+        None => "A custom core path is set; update that core yourself".into(),
+    }
 }

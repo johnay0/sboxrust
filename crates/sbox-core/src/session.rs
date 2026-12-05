@@ -10,7 +10,7 @@ use crate::api::ClashApi;
 use crate::config::{self, BuildInput, PROXY_TAG, RuleSetRef, profile_tag};
 use crate::download::rule_set_path;
 use crate::model::{Profile, Store};
-use crate::process::{CoreProcess, check, wait_port};
+use crate::process::{CoreProcess, check, check_version, ensure_port_free, wait_port};
 use crate::settings::Settings;
 use crate::util::{free_port, random_secret, write_atomic};
 
@@ -51,10 +51,49 @@ pub struct Session {
     pub config_path: PathBuf,
     /// Set when the group's config was rejected and only the selected profile is running.
     pub fallback_reason: Option<String>,
+    /// Problems that did not stop the connection (e.g. the system proxy could not be set).
+    pub warnings: Vec<String>,
+    run_dir: PathBuf,
 }
 
 pub fn run_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("run")
+}
+
+/// In the run folder while sboxrust has the system proxy pointed at its port: `<pid> <port>`.
+const SYSPROXY_MARKER: &str = "sysproxy.active";
+
+/// Undoes what an earlier sboxrust (or `sbox run`) left behind when it died without cleaning up: stops its cores
+/// and clears the system proxy it had set. Leaves alone what a still-running copy owns. Returns what was done.
+pub fn recover(data_dir: &Path) -> Vec<String> {
+    let run = run_dir(data_dir);
+    let mut out = crate::process::reap_orphans(&run);
+    let marker = run.join(SYSPROXY_MARKER);
+    if let Ok(text) = std::fs::read_to_string(&marker) {
+        let owner = text
+            .split_whitespace()
+            .next()
+            .and_then(|t| t.parse::<u32>().ok());
+        if owner.is_none_or(|o| o != std::process::id() && !crate::process::process_alive(o)) {
+            match crate::sysproxy::clear() {
+                Ok(()) => {
+                    out.push("Turned off the system proxy left on by an earlier sboxrust".into())
+                }
+                Err(e) => out.push(format!(
+                    "The system proxy left on by an earlier sboxrust could not be turned off: {e:#}"
+                )),
+            }
+            let _ = std::fs::remove_file(&marker);
+        }
+    }
+    out
+}
+
+/// Turns the system proxy off, whoever set it (`sbox proxy off`).
+pub fn clear_system_proxy(data_dir: &Path) -> Result<()> {
+    crate::sysproxy::clear()?;
+    let _ = std::fs::remove_file(run_dir(data_dir).join(SYSPROXY_MARKER));
+    Ok(())
 }
 
 impl Session {
@@ -64,9 +103,11 @@ impl Session {
             .store
             .profile(o.selected)
             .ok_or_else(|| anyhow!("the selected profile no longer exists"))?;
+        check_version(o.core)?;
         if s.tun && !crate::privilege::core_has_privileges(o.core) {
             return Err(NeedPrivileges.into());
         }
+        ensure_port_free(s.mixed_port, s.allow_lan)?;
         let mut group: Vec<&Profile> = o.store.in_group(sel.group).take(MAX_PROFILES).collect();
         if !group.iter().any(|p| p.id == sel.id) {
             group.push(sel);
@@ -130,9 +171,20 @@ impl Session {
             missing_rule_sets: out.missing_rule_sets,
             config_path,
             fallback_reason,
+            warnings: Vec::new(),
+            run_dir,
         };
-        if s.system_proxy {
-            session.set_system_proxy(true)?;
+        if crate::process::shutting_down() {
+            anyhow::bail!("sboxrust is exiting");
+        }
+        // A system proxy that can't be set (e.g. a desktop without proxy settings) doesn't stop the connection:
+        // the mixed port works without it.
+        if s.system_proxy
+            && let Err(e) = session.set_system_proxy(true)
+        {
+            session
+                .warnings
+                .push(format!("The system proxy could not be set: {e:#}"));
         }
         Ok(session)
     }
@@ -148,17 +200,39 @@ impl Session {
     }
 
     pub fn set_system_proxy(&mut self, on: bool) -> Result<()> {
+        let marker = self.run_dir.join(SYSPROXY_MARKER);
         if on {
-            crate::sysproxy::set("127.0.0.1", self.mixed_port)?;
+            // Recorded first, so a crash halfway through still gets cleaned up (here on drop, or by `recover`).
+            let _ = std::fs::write(
+                &marker,
+                format!("{} {}\n", std::process::id(), self.mixed_port),
+            );
+            self.system_proxy = true;
+            if let Err(e) = crate::sysproxy::set("127.0.0.1", self.mixed_port) {
+                // Undo whatever part was applied.
+                let _ = crate::sysproxy::clear();
+                self.system_proxy = false;
+                let _ = std::fs::remove_file(&marker);
+                return Err(e);
+            }
         } else if self.system_proxy {
             crate::sysproxy::clear()?;
+            self.system_proxy = false;
+            let _ = std::fs::remove_file(&marker);
         }
-        self.system_proxy = on;
         Ok(())
     }
 
     pub fn exited(&mut self) -> Option<i32> {
         self.proc.as_mut().and_then(CoreProcess::exited)
+    }
+
+    /// The core's last error lines, to explain an unexpected exit.
+    pub fn failure_detail(&self) -> String {
+        self.proc
+            .as_ref()
+            .map(CoreProcess::failure_detail)
+            .unwrap_or_default()
     }
 
     pub fn pid(&self) -> Option<u32> {
@@ -171,7 +245,9 @@ impl Session {
 
     fn shutdown(&mut self) {
         if self.system_proxy {
-            let _ = crate::sysproxy::clear();
+            if crate::sysproxy::clear().is_ok() {
+                let _ = std::fs::remove_file(self.run_dir.join(SYSPROXY_MARKER));
+            }
             self.system_proxy = false;
         }
         if let Some(p) = self.proc.take() {

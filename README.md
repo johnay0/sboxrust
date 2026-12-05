@@ -17,24 +17,37 @@ a patched or forked core, so you can update sing-box on its own from inside the 
   - share links, one per line, or a base64-encoded list of them
   - **Clash / Mihomo YAML** (`proxies:`)
   - **sing-box JSON**: a single outbound, a list of outbounds, or a full config
+
+  Profiles you already have are skipped, and a provider's error page is reported as such.
 - **Subscriptions** with auto-update, traffic used/total and expiry (`subscription-userinfo`), and an option to
   fetch through the proxy.
+  - Each subscription can send its own User-Agent; providers pick the format (and sometimes the servers) by it.
+  - A new subscription follows the provider's suggested interval (`profile-update-interval`).
+  - A failing subscription is retried later and later (from 5 minutes up to its interval), not every minute.
+    Its profiles are kept, even when the provider returns an empty or broken answer.
 - **TUN mode** (whole-system VPN) with the system, gVisor or mixed stack, plus a **system proxy** toggle
-  (Windows, macOS, GNOME and KDE).
+  (Windows, macOS, GNOME and KDE). If the system proxy can't be set (e.g. on Sway or Hyprland), the connection
+  still comes up, with a warning, and the proxy port works as usual.
+- **Crash-safe:** if sboxrust or `sbox run` is killed, the next start stops the sing-box core it left running and
+  turns off the system proxy it left on (`sbox proxy off` does the latter by hand).
 - **Routing modes** Rule / Global / Direct. These switch live, without a restart.
 - **Rules**:
   - bypass LAN
   - bypass countries (geoip + geosite rule sets, e.g. CN, IR, RU)
   - ad blocking
-  - custom direct, proxy and block lists: domains, keywords, regex, CIDRs, process names, ports, `geosite:`,
-    `geoip:`
+  - LAN host names (`printer.lan`, `nas.local`, `*.home.arpa`, single-label names) go direct with bypass LAN
+  - custom direct, proxy and block lists: domains, keywords, regex, CIDRs, process names or paths, ports and port
+    ranges (`port:8000-9000`), `geosite:`, `geoip:`. Lines that can't be read are listed under the box.
 - **DNS**: remote DNS over the proxy (DoH, DoT, DoQ, UDP, TCP), direct DNS (system, DHCP or any server), and an
   IPv4/IPv6 strategy.
 - **Instant switching** inside a group: the whole group sits behind a sing-box `selector`, so changing profile
   needs no restart.
 - **Latency tests** for a whole group in parallel. When disconnected, tests run in a temporary core.
 - **Live connections** view (with close), traffic speed and totals, and a log viewer.
+- When a connection fails, the top bar shows sing-box's own error lines, with Logs and Copy buttons.
 - Profile tools: edit, duplicate, copy share link, QR code, copy JSON, move between groups.
+- **Keyboard:** ↑/↓ to move (Shift to extend), Shift-click and Ctrl-click to select, Ctrl+A, Enter to use the
+  profile, Delete, Ctrl+V to import, Ctrl+Enter to connect or disconnect.
 - **Core manager**: download the pinned or the latest sing-box release from inside the app.
 - **Version and update checker** in the status bar: shows the sing-box core in use (bundled, downloaded or
   custom) and offers one-click updates when a newer sing-box or sboxrust release is out.
@@ -51,13 +64,13 @@ a patched or forked core, so you can update sing-box on its own from inside the 
 
 | Scheme | sing-box type | Notes |
 |---|---|---|
-| `vless://` | vless | TLS, REALITY, uTLS, Vision flow; tcp/ws/grpc/http/h2/httpupgrade/quic transports, WS early data |
-| `vmess://` | vmess | v2rayN base64 JSON and URI form |
+| `vless://` | vless | TLS, REALITY, uTLS, Vision flow; tcp/ws/grpc/http/h2/httpupgrade/quic transports, WS early data; SNI falls back to `host` |
+| `vmess://` | vmess | v2rayN base64 JSON, URI form and Shadowrocket form |
 | `trojan://` | trojan | all transports |
 | `ss://` | shadowsocks | SIP002 (base64 or plain user info), legacy base64, 2022 ciphers, `obfs-local` / `v2ray-plugin`, `shadow-tls` plugin (chained) |
-| `hysteria2://`, `hy2://` | hysteria2 | salamander obfs, port hopping (`mport`, `443,2000-3000`), pinned cert hash |
+| `hysteria2://`, `hy2://` | hysteria2 | salamander obfs, port hopping (`mport`, `443,2000-3000`), bandwidth with units (`100 Mbps`, `1 Gbps`); `pinSHA256` is ignored (sing-box only supports it from 1.15) |
 | `hysteria://` | hysteria | |
-| `tuic://` | tuic | v5 |
+| `tuic://` | tuic | v5 (v4's `token` is reported as unsupported) |
 | `anytls://` | anytls | |
 | `wireguard://`, `wg://` | wireguard endpoint | reserved bytes, multiple addresses |
 | `socks://`, `socks5://`, `socks4://` | socks | |
@@ -80,7 +93,7 @@ release bundles the official sing-box core.
 - **macOS:** open the `.dmg` and drag sboxrust to Applications. The app is not notarized, so the first time,
   right-click it and choose **Open** (or run `xattr -dr com.apple.quarantine /Applications/sboxrust.app`).
 
-If the core is missing, use **Settings → Core → Install** to download it.
+If the core is missing, use **Settings → Core → Install** to download it. sboxrust needs sing-box 1.12 or newer.
 
 ## TUN mode
 
@@ -116,7 +129,8 @@ Portable mode: put an empty file named `portable` next to the executable, and da
 also override the folder with `--data-dir DIR` or the `SBOXRUST_DATA_DIR` environment variable.
 
 The folder holds:
-- `profiles.json` and `settings.json`
+- `profiles.json` and `settings.json`. If one of them can't be read, it is kept as `*.broken-*.json` next to the
+  new one, and settings that can be read are kept.
 - `run/config.json`: the last generated sing-box config, handy for debugging
 - `rules/`: downloaded rule sets
 - `core/`: the core installed by the app
@@ -125,16 +139,24 @@ The folder holds:
 
 ```sh
 sbox import 'vless://…'                 # or a file, or - for stdin
-sbox import --sub https://provider/sub  # add a subscription group
+sbox import https://provider/sub        # add a subscription group (--sub to force, --proxy-link for an HTTP proxy)
+sbox update                             # update every subscription (exits non-zero if one fails)
 sbox list
 sbox test                               # URL-test every profile
 sbox run 3                              # connect with profile 3 until Ctrl-C (mixed proxy on 127.0.0.1:2080)
 sbox run 'hy2://…' --tun                # run a link directly, with TUN
+sbox run 3 --no-tun --no-system-proxy   # override what the settings turn on, for this run
 sbox gen 3                              # print the generated sing-box config
 sbox core install latest                # download sing-box
 sbox grant                              # give the core TUN privileges
+sbox rules update                       # download the geoip/geosite rule sets again
+sbox proxy off                          # turn the system proxy off
 sbox upgrade                            # check for sboxrust / sing-box updates (--apply to install sboxrust)
+sbox completions bash                   # shell completions (bash, zsh, fish, elvish, powershell)
 ```
+
+`--proxy socks5h://127.0.0.1:2080` sends downloads (subscriptions, the core, rule sets, updates) through a proxy.
+`sbox run` stops on Ctrl-C, SIGTERM or SIGHUP, and cleans up the core and the system proxy.
 
 ## Building
 
