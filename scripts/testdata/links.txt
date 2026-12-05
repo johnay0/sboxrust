@@ -22,3 +22,9 @@ naive+https://u:p@n.example.com:443#naive
 naive+quic://u:p@n.example.com:443#naiveq
 snell://psk123@s.example.com:443?version=4&obfs=http&obfs-host=x.com#snell
 shadowtls://pw@st.example.com:443?version=3&sni=a.com#stls-only
+vless://bf000d23-0752-40b4-affe-68f7707a9661@1.2.3.4:443?type=ws&path=%2Fws&host=cdn.example.com&security=tls#vless-ws-sni-from-host
+vmess://YXV0bzpiZjAwMGQyMy0wNzUyLTQwYjQtYWZmZS02OGY3NzA3YTk2NjFAMS4yLjMuNDo0NDM%3D?remarks=vmess-shadowrocket&obfs=websocket&tls=1&path=%2Fws&obfsParam=cdn.example.com
+trojan://pw@1.2.3.4:80?security=none&type=tcp&headerType=http&host=x.com&path=%2F#trojan-plain-http
+hy2://secret@h.example.com:443?sni=h.example.com&insecure=1&pinSHA256=AB%3ACD%3AEF%3A01&up=50%20Mbps&down=1%20Gbps#hy2-pin-units
+wireguard://YEocP0e2o1WT5GlvBvQzVF7EeR6z9aCk7ANErSnoS1I%3D@162.159.192.1:2408?publickey=bmXOC%2BF1FxEMF9dyiK2H5%2F1SUtzH0JuVo51h2wPfgyo%3D&address=172.16.0.2%2F32&reserved=U4An#warp-reserved-b64
+ss://YWVzLTI1Ni1nY206cGFzc3dvcmQ@1.2.3.4:443/?plugin=shadow-tls%3Bhost%3Dcloud.tencent.com%3Bpassword%3Dabc%3Bversion%3D3&uot=1#ss-stls-uot

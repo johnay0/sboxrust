@@ -211,3 +211,243 @@ fn singbox_json_import() {
     assert_eq!(r[1].extra.len(), 1);
     assert!(r[1].outbound.get("tag").is_none());
 }
+
+#[test]
+fn sni_falls_back_to_host() {
+    let o = p("vless://id@1.2.3.4:443?security=tls&type=ws&path=%2Fws&host=cdn.example.com#a");
+    assert_eq!(o["tls"]["server_name"], "cdn.example.com");
+    // An explicit SNI wins; HTTP host lists give their first entry; IP hosts are never a server name.
+    let o = p("vless://id@1.2.3.4:443?security=tls&sni=s.com&type=ws&host=cdn.example.com");
+    assert_eq!(o["tls"]["server_name"], "s.com");
+    let o = p("trojan://pw@1.2.3.4:443?type=http&host=a.com%2Cb.com&path=%2F");
+    assert_eq!(o["tls"]["server_name"], "a.com");
+    let o = p("vless://id@1.2.3.4:443?security=tls&type=ws&host=5.6.7.8");
+    assert!(o["tls"].get("server_name").is_none());
+    let o = p("vless://id@1.2.3.4:80?security=none&type=ws&host=cdn.example.com");
+    assert!(o.get("tls").is_none());
+    // v2rayN JSON: the first host.
+    let v = json!({"add":"1.2.3.4","port":"443","id":"u","net":"http","host":"h1.com,h2.com","tls":"tls"});
+    let o = p(&format!(
+        "vmess://{}",
+        crate::util::b64_encode(v.to_string())
+    ));
+    assert_eq!(o["tls"]["server_name"], "h1.com");
+}
+
+#[test]
+fn vmess_percent_encoded_and_shadowrocket() {
+    // v2rayN base64 with its padding percent-encoded.
+    let mut link = String::new();
+    for ps in ["a", "ab", "abc"] {
+        let v = json!({"v":"2","ps":ps,"add":"a.com","port":"443","id":"bf000d23-0752-40b4-affe-68f7707a9661","net":"tcp","tls":""});
+        let b = crate::util::b64_encode(v.to_string());
+        if b.ends_with('=') {
+            link = format!("vmess://{}", b.replace('=', "%3D"));
+            break;
+        }
+    }
+    assert!(link.ends_with("%3D"), "{link}");
+    let o = p(&link);
+    assert_eq!(o["server"], "a.com");
+    assert_eq!(o["uuid"], "bf000d23-0752-40b4-affe-68f7707a9661");
+
+    // Shadowrocket: base64(security:uuid@host:port) with the settings in the query.
+    let blob =
+        crate::util::b64_encode("aes-128-gcm:bf000d23-0752-40b4-affe-68f7707a9661@1.2.3.4:443");
+    let r = parse(&format!(
+        "vmess://{blob}?remarks=SR%20node&obfs=websocket&tls=1&path=%2Fws&obfsParam=cdn.example.com&alterId=0"
+    ))
+    .unwrap();
+    assert_eq!(r.name, "SR node");
+    let o = r.outbound;
+    assert_eq!(o["security"], "aes-128-gcm");
+    assert_eq!(o["uuid"], "bf000d23-0752-40b4-affe-68f7707a9661");
+    assert_eq!(o["server_port"], 443);
+    assert_eq!(o["transport"]["type"], "ws");
+    assert_eq!(o["transport"]["path"], "/ws");
+    assert_eq!(o["transport"]["headers"]["Host"], "cdn.example.com");
+    assert_eq!(o["tls"]["server_name"], "cdn.example.com");
+}
+
+#[test]
+fn vmess_without_uuid_is_rejected() {
+    assert!(parse("vmess://@a.com:443?type=tcp").is_err());
+    assert!(parse("vmess://a.com:443?type=tcp#x").is_err());
+    assert!(parse("vmess://not-base64-at-all!").is_err());
+    let v = json!({"add":"a.com","port":"443","id":"","net":"tcp"});
+    assert!(
+        parse(&format!(
+            "vmess://{}",
+            crate::util::b64_encode(v.to_string())
+        ))
+        .is_err()
+    );
+}
+
+#[test]
+fn hysteria2_pin_is_not_a_public_key_pin() {
+    let o = p(
+        "hy2://pw@h.com:443?sni=h.com&insecure=1&pinSHA256=AB%3ACD%3AEF%3A01%3A23%3A45%3A67%3A89%3AAB%3ACD%3AEF%3A01%3A23%3A45%3A67%3A89%3AAB%3ACD%3AEF%3A01%3A23%3A45%3A67%3A89%3AAB%3ACD%3AEF%3A01%3A23%3A45%3A67%3A89",
+    );
+    assert!(o["tls"].get("certificate_public_key_sha256").is_none());
+    assert_eq!(o["tls"]["insecure"], true);
+}
+
+#[test]
+fn bandwidth_units() {
+    for (s, want) in [
+        ("100", Some(100)),
+        ("100 Mbps", Some(100)),
+        ("100mbps", Some(100)),
+        ("100 MBPS", Some(100)),
+        ("100M", Some(100)),
+        ("1.5 Gbps", Some(1500)),
+        ("1 Tbps", Some(1_000_000)),
+        ("500 Kbps", Some(1)),
+        ("2500 kbps", Some(3)),
+        ("1000000 bps", Some(1)),
+        ("10 MBps", Some(80)),
+        ("800 KBps", Some(6)),
+        ("1 GBps", Some(8000)),
+        ("0", None),
+        ("fast", None),
+        ("100 furlongs", None),
+    ] {
+        assert_eq!(parse_mbps(s), want, "{s}");
+    }
+    let o = p("hy2://pw@h.com:443?up=50%20Mbps&down=1%20Gbps");
+    assert_eq!(
+        (o["up_mbps"].as_u64(), o["down_mbps"].as_u64()),
+        (Some(50), Some(1000))
+    );
+    let o = p("hysteria://h.com:443?auth=pw&upmbps=10%20MBps&downmbps=200");
+    assert_eq!(
+        (o["up_mbps"].as_u64(), o["down_mbps"].as_u64()),
+        (Some(80), Some(200))
+    );
+}
+
+#[test]
+fn wireguard_reserved_base64() {
+    let base = "wireguard://k%3D@1.1.1.1:2408?publickey=pk&address=172.16.0.2";
+    let o = p(&format!("{base}&reserved=U4An"));
+    assert_eq!(o["peers"][0]["reserved"], json!([83, 128, 39]));
+    // URL-safe, unpadded.
+    let o = p(&format!("{base}&reserved=_-_-"));
+    assert_eq!(o["peers"][0]["reserved"], json!([255, 239, 254]));
+}
+
+#[test]
+fn ss_shadow_tls_keeps_uot_and_mux() {
+    let o = p(
+        "ss://YWVzLTI1Ni1nY206cGFzc3dvcmQ@1.2.3.4:443/?plugin=shadow-tls%3Bhost%3Da.com%3Bpassword%3Dabc%3Bversion%3D3&uot=1&mux=1",
+    );
+    assert_eq!(o["detour"], "shadowtls");
+    assert_eq!(o["udp_over_tcp"], true);
+    assert_eq!(o["multiplex"]["protocol"], "h2mux");
+}
+
+#[test]
+fn http_header_obfuscation_round_trips() {
+    // TCP with an HTTP header is sing-box's HTTP transport without TLS, and back.
+    for link in [
+        "vless://id@1.2.3.4:80?encryption=none&security=none&type=tcp&headerType=http&host=x.com&path=%2Fa#v",
+        "trojan://pw@1.2.3.4:80?security=none&type=tcp&headerType=http&host=x.com&path=%2F&method=POST#t",
+        "vmess://bf000d23-0752-40b4-affe-68f7707a9661@a.com:80?type=tcp&headerType=http&host=x.com&path=%2F#vm",
+    ] {
+        let a = parse(link).unwrap();
+        assert_eq!(a.outbound["transport"]["type"], "http", "{link}");
+        assert!(a.outbound.get("tls").is_none(), "{link}");
+        let exported = to_link(&a.name, &a.outbound).unwrap();
+        assert!(!exported.contains("type=http"), "{exported}");
+        let b = parse(&exported).unwrap_or_else(|e| panic!("{exported}: {e}"));
+        assert_eq!(a, b, "{link} → {exported}");
+    }
+    let o = p("trojan://pw@1.2.3.4:80?security=none&type=tcp&headerType=http&method=POST");
+    assert_eq!(o["transport"]["method"], "POST");
+}
+
+#[test]
+fn more_export_round_trips() {
+    let vm = json!({"v":"2","ps":"vm6","add":"2001:db8::1","port":"443","id":"bf000d23-0752-40b4-affe-68f7707a9661","aid":"0","scy":"auto","net":"ws","type":"none","host":"cdn.example.com","path":"/ws?ed=2048","tls":"tls","sni":"cdn.example.com","alpn":"h2,http/1.1","fp":"chrome","allowInsecure":"1"});
+    let vm = format!("vmess://{}", crate::util::b64_encode(vm.to_string()));
+    for link in [
+        vm.as_str(),
+        "trojan://pw@t.com:80?security=none&type=ws&path=%2Fx&host=t.com#plain-trojan",
+        "vless://bf000d23-0752-40b4-affe-68f7707a9661@[2001:db8::1]:443?encryption=none&security=tls&sni=a.com&type=grpc&serviceName=g#v6",
+        "vless://id@1.2.3.4:443?security=tls&type=ws&path=%2Fws%3Fed%3D2048&host=cdn.example.com#ed",
+        "hy2://secret@[2001:db8::2]:443?sni=h.com&upmbps=50&downmbps=200#hy",
+        "ss://YWVzLTI1Ni1nY206cGFzc3dvcmQ@[2001:db8::3]:8388?uot=1#ss6",
+    ] {
+        let a = parse(link).unwrap();
+        let exported = to_link(&a.name, &a.outbound).unwrap();
+        let b = parse(&exported).unwrap_or_else(|e| panic!("{exported}: {e}"));
+        assert_eq!(a, b, "{link} → {exported}");
+    }
+    let o = p(&vm);
+    assert_eq!(o["tls"]["insecure"], true);
+    assert_eq!(o["tls"]["alpn"], json!(["h2", "http/1.1"]));
+    assert_eq!(o["transport"]["max_early_data"], 2048);
+    assert_eq!(o["server"], "2001:db8::1");
+    let o = p("trojan://pw@t.com:80?security=none#x");
+    let again = parse(&to_link("x", &o).unwrap()).unwrap();
+    assert!(again.outbound.get("tls").is_none());
+}
+
+#[test]
+fn share_link_of_chained_profiles() {
+    let profile = |link: &str| {
+        let r = parse(link).unwrap();
+        crate::model::Profile {
+            id: 1,
+            group: 1,
+            name: r.name,
+            outbound: r.outbound,
+            extra: r.extra,
+            latency: None,
+        }
+    };
+    let link = "ss://YWVzLTI1Ni1nY206cGFzc3dvcmQ@1.2.3.4:443/?plugin=shadow-tls%3Bhost%3Dcloud.tencent.com%3Bpassword%3Dabc%3Bversion%3D3&uot=1#st";
+    let a = profile(link);
+    let shared = a.share_link().unwrap();
+    assert!(shared.contains("@1.2.3.4:443"), "{shared}");
+    let b = parse(&shared).unwrap();
+    assert_eq!(
+        (&a.name, &a.outbound, &a.extra),
+        (&b.name, &b.outbound, &b.extra)
+    );
+
+    // Other chains have no link form.
+    let mut c = profile("vless://id@a.com:443?security=tls#c");
+    c.outbound["detour"] = "hop".into();
+    c.extra =
+        vec![json!({"type": "socks", "tag": "hop", "server": "1.1.1.1", "server_port": 1080})];
+    assert_eq!(c.share_link(), None);
+    // Unchained profiles are unchanged.
+    assert!(
+        profile("vless://id@a.com:443?security=tls#d")
+            .share_link()
+            .is_some()
+    );
+}
+
+#[test]
+fn redacted_links_hide_credentials() {
+    assert_eq!(
+        redact_link("vless://secret-uuid@example.com:443?security=tls&sni=a.com#My%20node"),
+        "vless://…example.com:443#My node"
+    );
+    assert_eq!(
+        redact_link("trojan://pw@[2001:db8::1]:443"),
+        "trojan://…[2001:db8::1]:443"
+    );
+    let legacy = crate::util::b64_encode("aes-256-gcm:secret@example.org:1234");
+    assert_eq!(redact_link(&format!("ss://{legacy}#old")), "ss://…#old");
+    let v = json!({"ps":"vm","add":"a.com","port":"443","id":"secret-uuid"});
+    let vm = format!("vmess://{}", crate::util::b64_encode(v.to_string()));
+    assert_eq!(redact_link(&vm), "vmess://…a.com:443#vm");
+    assert_eq!(
+        redact_link("hysteria://h.com:443?auth=secret"),
+        "hysteria://…h.com:443"
+    );
+}

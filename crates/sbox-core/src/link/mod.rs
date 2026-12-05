@@ -7,11 +7,10 @@
 mod export;
 mod uri;
 
-pub use export::to_link;
+pub use export::{to_link, to_share_link};
 pub use uri::Uri;
 
 use anyhow::{Context, Result, anyhow, bail};
-use base64::Engine;
 use serde_json::{Map, Value, json};
 
 use crate::util::{b64_decode, is_endpoint_type};
@@ -150,7 +149,11 @@ fn tls_from_query(u: &Uri, forced: bool) -> Option<Value> {
     }
     let mut t = Map::new();
     t.insert("enabled".into(), true.into());
-    let sni = u.q_any(&["sni", "peer", "serverName", "servername"]);
+    // Like v2rayN and Mihomo: without an explicit SNI, the transport's Host is the server name.
+    let sni = u
+        .q_any(&["sni", "peer", "serverName", "servername"])
+        .map(str::to_owned)
+        .or_else(|| u.q("host").and_then(sni_from_host));
     put(&mut t, "server_name", sni);
     if u.q_bool(&[
         "allowInsecure",
@@ -172,9 +175,8 @@ fn tls_from_query(u: &Uri, forced: bool) -> Option<Value> {
     {
         t.insert("utls".into(), json!({"enabled": true, "fingerprint": fp}));
     }
-    if let Some(pin) = u.q_any(&["pinSHA256", "pinsha256"]) {
-        t.insert("certificate_public_key_sha256".into(), json!(csv(pin)));
-    }
+    // Hysteria2 `pinSHA256` is the hex SHA-256 of the whole certificate. sing-box 1.14 can only pin the public key
+    // (`certificate_public_key_sha256`, a different hash; `certificate_sha256` arrives in 1.15), so it is ignored.
     if reality {
         let mut r = Map::new();
         r.insert("enabled".into(), true.into());
@@ -200,6 +202,40 @@ fn tls_from_query(u: &Uri, forced: bool) -> Option<Value> {
     Some(t.into())
 }
 
+/// The server name implied by a Host header value: its first entry without a port, unless it is an IP address.
+pub(crate) fn sni_from_host(host: &str) -> Option<String> {
+    let h = host.split(',').map(str::trim).find(|h| !h.is_empty())?;
+    let h = match h.rsplit_once(':') {
+        Some((name, port)) if !name.contains(':') && port.bytes().all(|b| b.is_ascii_digit()) => {
+            name
+        }
+        _ => h,
+    };
+    let bare = h.trim_start_matches('[').trim_end_matches(']');
+    (!h.is_empty() && bare.parse::<std::net::IpAddr>().is_err()).then(|| h.to_owned())
+}
+
+/// Xray-style early data in a WebSocket path: `/ws?ed=2048` → (`/ws`, `Some(2048)`); other query keys are kept.
+pub(crate) fn split_early_data(path: &str) -> (String, Option<u64>) {
+    let Some((p, q)) = path.split_once('?') else {
+        return (path.to_owned(), None);
+    };
+    let mut ed = None;
+    let mut rest = Vec::new();
+    for kv in q.split('&') {
+        match kv.split_once('=') {
+            Some(("ed", n)) => ed = n.parse::<u64>().ok().or(ed),
+            _ => rest.push(kv),
+        }
+    }
+    let path = if rest.is_empty() {
+        p.to_owned()
+    } else {
+        format!("{p}?{}", rest.join("&"))
+    };
+    (path, ed)
+}
+
 fn ech_pem(b64: &str) -> Vec<String> {
     vec![
         "-----BEGIN ECH CONFIGS-----".into(),
@@ -215,45 +251,31 @@ fn transport(
     path: Option<&str>,
     header_type: Option<&str>,
     service_name: Option<&str>,
+    method: Option<&str>,
 ) -> Result<Option<Value>> {
     let net = net.to_ascii_lowercase();
     let mut t = Map::new();
     match net.as_str() {
         "" | "tcp" | "raw" => {
-            if header_type == Some("http") {
+            // Xray's HTTP header obfuscation over TCP: sing-box's plain HTTP/1.1 transport.
+            if header_type.is_some_and(|h| h.eq_ignore_ascii_case("http")) {
                 t.insert("type".into(), "http".into());
                 put(&mut t, "host", host.map(csv));
                 put(&mut t, "path", path);
-                t.insert("method".into(), "GET".into());
+                t.insert("method".into(), method.unwrap_or("GET").into());
             } else {
                 return Ok(None);
             }
         }
         "ws" | "websocket" => {
             t.insert("type".into(), "ws".into());
-            let mut path = path.unwrap_or("/").to_owned();
-            // Xray-style early data in the path: /path?ed=2048
-            if let Some((p, q)) = path.clone().split_once('?') {
-                let mut rest = Vec::new();
-                for kv in q.split('&') {
-                    match kv.split_once('=') {
-                        Some(("ed", n)) => {
-                            if let Ok(n) = n.parse::<u64>() {
-                                t.insert("max_early_data".into(), n.into());
-                                t.insert(
-                                    "early_data_header_name".into(),
-                                    "Sec-WebSocket-Protocol".into(),
-                                );
-                            }
-                        }
-                        _ => rest.push(kv),
-                    }
-                }
-                path = if rest.is_empty() {
-                    p.to_owned()
-                } else {
-                    format!("{p}?{}", rest.join("&"))
-                };
+            let (path, ed) = split_early_data(path.unwrap_or("/"));
+            if let Some(n) = ed {
+                t.insert("max_early_data".into(), n.into());
+                t.insert(
+                    "early_data_header_name".into(),
+                    "Sec-WebSocket-Protocol".into(),
+                );
             }
             t.insert("path".into(), path.into());
             if let Some(h) = host {
@@ -289,6 +311,7 @@ fn transport_from_query(u: &Uri) -> Result<Option<Value>> {
         u.q("path"),
         u.q("headerType"),
         u.q_any(&["serviceName", "service_name"]),
+        u.q("method"),
     )
 }
 
@@ -317,7 +340,9 @@ fn vless(u: &Uri) -> Result<Parsed> {
     if let Some(enc) = u.q("encryption")
         && enc != "none"
     {
-        bail!("VLESS encryption {enc:?} is Xray-only and not supported by sing-box");
+        // Only the mode: the rest of the value (`mlkem768x25519plus.native.0rtt.<key>`) is key material.
+        let mode = enc.split('.').next().unwrap_or_default();
+        bail!("VLESS encryption {mode:?} is Xray-only and not supported by sing-box");
     }
     if let Some(flow) = u.q("flow") {
         // xtls-rprx-vision-udp443 is Xray's name for vision with UDP/443 allowed.
@@ -347,25 +372,53 @@ fn trojan(u: &Uri) -> Result<Parsed> {
 }
 
 fn vmess(link: &str) -> Result<Parsed> {
-    let body = &link[link.find("://").unwrap_or(0) + 3..];
+    let body = link.split_once("://").map_or(link, |(_, b)| b);
     let (body, frag) = body.split_once('#').unwrap_or((body, ""));
-    // v2rayN format: base64 of a JSON object.
-    if let Ok(bytes) = b64_decode(body)
-        && let Ok(v) = serde_json::from_slice::<Value>(&bytes)
-    {
-        return vmess_json(&v);
+    let (blob, query) = body.split_once('?').unwrap_or((body, ""));
+    // Base64 (sometimes percent-encoded: `…fQ%3D%3D`) of either a v2rayN JSON object or Shadowrocket's
+    // `security:uuid@host:port`, which keeps its settings in the query.
+    let decoded = if blob.contains('@') {
+        None
+    } else {
+        b64_decode(&uri::decode(blob))
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok())
+    };
+    if let Some(text) = decoded {
+        let text = text.trim();
+        if text.starts_with('{') {
+            let v: Value = serde_json::from_str(text).context("base64 JSON")?;
+            return vmess_json(&v, &uri::decode(frag));
+        }
+        let Some((ui, host_port)) = text.rsplit_once('@') else {
+            bail!("the base64 body is neither v2rayN JSON nor security:uuid@host:port");
+        };
+        let (cipher, uuid) = ui.split_once(':').unwrap_or(("auto", ui));
+        let u = Uri::parse(&format!("vmess://{uuid}@{host_port}?{query}#{frag}"))?;
+        return vmess_uri(&u, Some(cipher), true);
     }
-    let _ = frag;
     // Otherwise a standard URI: vmess://uuid@host:port?...
     let u = Uri::parse(link)?;
-    let mut m = base("vmess", &u, 443)?;
-    m.insert(
-        "uuid".into(),
-        uri::decode(u.userinfo.as_deref().unwrap_or_default()).into(),
-    );
+    if u.userinfo.is_none() {
+        bail!("neither base64 nor vmess://uuid@host:port");
+    }
+    vmess_uri(&u, None, false)
+}
+
+/// `vmess://uuid@host:port?…`, or the decoded Shadowrocket form (`cipher` from the base64 body; `obfs`,
+/// `obfsParam`, `remarks` in the query).
+fn vmess_uri(u: &Uri, cipher: Option<&str>, shadowrocket: bool) -> Result<Parsed> {
+    let mut m = base("vmess", u, 443)?;
+    let uuid = uri::decode(u.userinfo.as_deref().unwrap_or_default());
+    if uuid.trim().is_empty() {
+        bail!("missing uuid");
+    }
+    m.insert("uuid".into(), uuid.into());
     m.insert(
         "security".into(),
-        u.q_any(&["encryption", "scy", "security_vmess"])
+        cipher
+            .filter(|c| !c.is_empty())
+            .or(u.q_any(&["encryption", "scy", "security_vmess"]))
             .unwrap_or("auto")
             .into(),
     );
@@ -376,11 +429,41 @@ fn vmess(link: &str) -> Result<Parsed> {
             .unwrap_or(0)
             .into(),
     );
-    put(&mut m, "tls", tls_from_query(&u, false));
-    put(&mut m, "transport", transport_from_query(&u)?);
+    let mut tls = tls_from_query(u, false);
+    let transport = if shadowrocket {
+        let (net, header) = match u.q_any(&["type", "net", "network", "obfs"]) {
+            None | Some("none") => ("tcp", None),
+            Some("websocket") => ("ws", None),
+            Some("http") => ("tcp", Some("http")),
+            Some(other) => (other, None),
+        };
+        let host = u.q_any(&["obfsParam", "host"]);
+        if let Some(t) = tls.as_mut()
+            && t.get("server_name").is_none()
+            && let Some(sni) = host.and_then(sni_from_host)
+        {
+            t["server_name"] = sni.into();
+        }
+        transport(
+            net,
+            host,
+            u.q("path"),
+            header,
+            u.q("serviceName"),
+            u.q("method"),
+        )?
+    } else {
+        transport_from_query(u)?
+    };
+    put(&mut m, "tls", tls);
+    put(&mut m, "transport", transport);
     m.insert("packet_encoding".into(), "xudp".into());
-    put(&mut m, "multiplex", multiplex_from_query(&u));
-    Ok(Parsed::new(u.name_or(&u.host), m))
+    put(&mut m, "multiplex", multiplex_from_query(u));
+    let name = match u.q("remarks") {
+        Some(r) if shadowrocket && u.fragment.is_empty() => r.to_owned(),
+        _ => u.name_or(&u.host),
+    };
+    Ok(Parsed::new(name, m))
 }
 
 fn jstr<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
@@ -395,33 +478,46 @@ fn jnum(v: &Value, k: &str) -> Option<u64> {
     }
 }
 
-fn vmess_json(v: &Value) -> Result<Parsed> {
+fn jbool(v: &Value, keys: &[&str]) -> bool {
+    keys.iter().any(|k| match v.get(*k) {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_u64() == Some(1),
+        Some(Value::String(s)) => matches!(s.trim(), "1" | "true"),
+        _ => false,
+    })
+}
+
+fn vmess_json(v: &Value, fragment: &str) -> Result<Parsed> {
     let server = jstr(v, "add").ok_or_else(|| anyhow!("missing add"))?;
     let port = jnum(v, "port").ok_or_else(|| anyhow!("missing port"))?;
     let mut m = Map::new();
     m.insert("type".into(), "vmess".into());
     m.insert("server".into(), server.into());
     m.insert("server_port".into(), port.into());
-    m.insert(
-        "uuid".into(),
-        jstr(v, "id").ok_or_else(|| anyhow!("missing id"))?.into(),
-    );
+    let uuid = jstr(v, "id")
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| anyhow!("missing id"))?;
+    m.insert("uuid".into(), uuid.into());
     m.insert("security".into(), jstr(v, "scy").unwrap_or("auto").into());
     m.insert("alter_id".into(), jnum(v, "aid").unwrap_or(0).into());
     let tls = jstr(v, "tls").unwrap_or_default();
     if tls == "tls" || tls == "reality" {
         let mut t = Map::new();
         t.insert("enabled".into(), true.into());
-        put(&mut t, "server_name", jstr(v, "sni").or(jstr(v, "host")));
+        put(
+            &mut t,
+            "server_name",
+            jstr(v, "sni")
+                .map(str::to_owned)
+                .or_else(|| jstr(v, "host").and_then(sni_from_host)),
+        );
         if let Some(alpn) = jstr(v, "alpn") {
             t.insert("alpn".into(), csv(alpn).into());
         }
-        if let Some(fp) = jstr(v, "fp") {
+        if let Some(fp) = jstr(v, "fp").filter(|f| *f != "none") {
             t.insert("utls".into(), json!({"enabled": true, "fingerprint": fp}));
         }
-        if matches!(v.get("allowInsecure"), Some(Value::Bool(true)))
-            || jstr(v, "allowInsecure").is_some_and(|s| s == "1" || s == "true")
-        {
+        if jbool(v, &["allowInsecure", "insecure", "skip-cert-verify"]) {
             t.insert("insecure".into(), true.into());
         }
         m.insert("tls".into(), t.into());
@@ -431,10 +527,14 @@ fn vmess_json(v: &Value) -> Result<Parsed> {
     put(
         &mut m,
         "transport",
-        transport(net, jstr(v, "host"), path, jstr(v, "type"), path)?,
+        transport(net, jstr(v, "host"), path, jstr(v, "type"), path, None)?,
     );
     m.insert("packet_encoding".into(), "xudp".into());
-    let name = jstr(v, "ps").unwrap_or(server).to_owned();
+    let name = match jstr(v, "ps") {
+        Some(ps) => ps.to_owned(),
+        None if !fragment.trim().is_empty() => fragment.trim().to_owned(),
+        None => server.to_owned(),
+    };
     Ok(Parsed::new(name, m))
 }
 
@@ -470,6 +570,10 @@ fn shadowsocks(link: &str) -> Result<Parsed> {
     let mut m = base("shadowsocks", &u, 8388)?;
     m.insert("method".into(), method.to_ascii_lowercase().into());
     m.insert("password".into(), password.into());
+    if u.q_bool(&["uot", "udp-over-tcp"]) {
+        m.insert("udp_over_tcp".into(), true.into());
+    }
+    put(&mut m, "multiplex", multiplex_from_query(&u));
     if let Some(plugin) = u.q("plugin") {
         let (name, opts) = plugin.split_once(';').unwrap_or((plugin, ""));
         let name = match name {
@@ -485,10 +589,6 @@ fn shadowsocks(link: &str) -> Result<Parsed> {
             other => bail!("shadowsocks plugin {other:?} is not supported by sing-box"),
         }
     }
-    if u.q_bool(&["uot", "udp-over-tcp"]) {
-        m.insert("udp_over_tcp".into(), true.into());
-    }
-    put(&mut m, "multiplex", multiplex_from_query(&u));
     Ok(Parsed::new(u.name_or(&u.host), m))
 }
 
@@ -666,9 +766,39 @@ fn hysteria2(u: &Uri) -> Result<Parsed> {
     Ok(Parsed::new(u.name_or(&u.host), m))
 }
 
-fn parse_mbps(s: &str) -> Option<u64> {
-    let digits: String = s.chars().take_while(char::is_ascii_digit).collect();
-    digits.parse().ok()
+/// Bandwidth in whole Mbps (at least 1) from `100` (plain numbers are Mbps), `100 Mbps`, `1.5 Gbps`, `500kbps`,
+/// `10 MBps`. The k/M/G/T prefixes are decimal and case-insensitive. Units are bits per second, except Mihomo's
+/// byte units (a capital `B` before a lowercase `ps`: `Bps`, `KBps`, `MBps`, `GBps`, `TBps`), which count ×8.
+/// `None` for zero, garbage or an unknown unit.
+pub(crate) fn parse_mbps(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let split = s
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(s.len());
+    let (num, unit) = s.split_at(split);
+    let n: f64 = num.parse().ok()?;
+    let unit = unit.trim();
+    let (scale, rest) = match unit.chars().next().map(|c| c.to_ascii_lowercase()) {
+        None => (1.0, ""),
+        Some('k') => (1e-3, &unit[1..]),
+        Some('m') => (1.0, &unit[1..]),
+        Some('g') => (1e3, &unit[1..]),
+        Some('t') => (1e6, &unit[1..]),
+        Some(_) => (1e-6, unit),
+    };
+    let factor = if matches!(rest, "Bps" | "B/s") {
+        8.0
+    } else if rest.is_empty()
+        || ["bps", "b/s", "b"]
+            .iter()
+            .any(|b| rest.eq_ignore_ascii_case(b))
+    {
+        1.0
+    } else {
+        return None;
+    };
+    let mbps = n * scale * factor;
+    (mbps.is_finite() && mbps > 0.0).then(|| (mbps.round() as u64).max(1))
 }
 
 fn hysteria(u: &Uri) -> Result<Parsed> {
@@ -855,18 +985,8 @@ fn wireguard(u: &Uri) -> Result<Parsed> {
             .unwrap_or_else(|| vec!["0.0.0.0/0".into(), "::/0".into()])
             .into(),
     );
-    if let Some(r) = u.q("reserved") {
-        let bytes: Vec<u64> = if r.contains(',') {
-            r.split(',').filter_map(|x| x.trim().parse().ok()).collect()
-        } else {
-            base64::engine::general_purpose::STANDARD
-                .decode(r)
-                .map(|b| b.into_iter().map(u64::from).collect())
-                .unwrap_or_default()
-        };
-        if bytes.len() == 3 {
-            peer.insert("reserved".into(), bytes.into());
-        }
+    if let Some(r) = u.q("reserved").and_then(wg_reserved) {
+        peer.insert("reserved".into(), r.into());
     }
     put(
         &mut peer,
@@ -884,6 +1004,81 @@ fn wireguard(u: &Uri) -> Result<Parsed> {
     );
     m.insert("peers".into(), vec![Value::Object(peer)].into());
     Ok(Parsed::new(u.name_or(&u.host), m))
+}
+
+/// WireGuard `reserved`: `1,2,3` or the three bytes in base64 (`U4An`).
+pub(crate) fn wg_reserved(r: &str) -> Option<Vec<u64>> {
+    let bytes: Vec<u64> = if r.contains(',') {
+        r.split(',')
+            .map(|x| x.trim().parse::<u8>().ok().map(u64::from))
+            .collect::<Option<_>>()?
+    } else {
+        b64_decode(r).ok()?.into_iter().map(u64::from).collect()
+    };
+    (bytes.len() == 3).then_some(bytes)
+}
+
+/// A link for logs and error messages, without credentials: `vless://…example.com:443#name`, or only
+/// `scheme://…#name` when the address cannot be shown without decoding secrets.
+pub fn redact_link(link: &str) -> String {
+    let link = link.trim();
+    let Some((scheme, _)) = link.split_once("://") else {
+        return "…".into();
+    };
+    let scheme = if !scheme.is_empty()
+        && scheme.len() <= 16
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+    {
+        scheme.to_ascii_lowercase()
+    } else {
+        "?".into()
+    };
+    let addr_of = |host: &str, port: Option<u64>| match port {
+        Some(p) if host.contains(':') => format!("[{host}]:{p}"),
+        Some(p) => format!("{host}:{p}"),
+        None => host.to_owned(),
+    };
+    let mut addr = None;
+    let mut name = None;
+    if let Ok(u) = Uri::parse(link) {
+        let hostname_like = !u.host.is_empty()
+            && u.host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || ".-_:".contains(c));
+        let port = u.port_num(0).ok().filter(|p| *p > 0).map(u64::from);
+        // Without user info the "host" may be a base64 blob holding the credentials (legacy ss, v2rayN vmess).
+        if hostname_like && (u.userinfo.is_some() || port.is_some()) {
+            addr = Some(addr_of(&u.host, port));
+        }
+        let (_, body) = link.split_once("://").unwrap_or_default();
+        let blob = body.split(['#', '?']).next().unwrap_or_default();
+        if scheme == "vmess"
+            && u.userinfo.is_none()
+            && let Ok(json) = b64_decode(&uri::decode(blob))
+            && let Ok(v) = serde_json::from_slice::<Value>(&json)
+        {
+            addr = jstr(&v, "add").map(|a| addr_of(a, jnum(&v, "port")));
+            name = jstr(&v, "ps").map(str::to_owned);
+        }
+        if !u.fragment.is_empty() {
+            name = Some(u.fragment.clone());
+        } else if let Some(r) = u.q("remarks") {
+            name = Some(r.to_owned());
+        }
+    }
+    let mut out = format!("{scheme}://…{}", addr.unwrap_or_default());
+    if let Some(n) = name {
+        out.push('#');
+        if n.chars().count() > 60 {
+            out.extend(n.chars().take(60));
+            out.push('…');
+        } else {
+            out.push_str(&n);
+        }
+    }
+    out
 }
 
 /// Imports sing-box outbound/endpoint JSON: a single object, an array, or a full config.

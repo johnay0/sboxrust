@@ -68,7 +68,7 @@ impl Profile {
     }
 
     pub fn share_link(&self) -> Option<String> {
-        crate::link::to_link(&self.name, &self.outbound)
+        crate::link::to_share_link(&self.name, &self.outbound, &self.extra)
     }
 }
 

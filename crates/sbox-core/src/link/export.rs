@@ -75,29 +75,61 @@ fn tls_query(q: &mut Q, o: &Value) {
     }
 }
 
+fn tls_enabled(o: &Value) -> bool {
+    o["tls"]["enabled"].as_bool().unwrap_or(false)
+}
+
+/// The WebSocket path with Xray-style early data (`?ed=2048`), which means the `Sec-WebSocket-Protocol` header.
+fn ws_path(t: &Value) -> String {
+    let mut path = s(t, "path").to_owned();
+    if let Some(ed) = t["max_early_data"].as_u64().filter(|n| *n > 0)
+        && s(t, "early_data_header_name") == "Sec-WebSocket-Protocol"
+    {
+        path.push(if path.contains('?') { '&' } else { '?' });
+        path.push_str(&format!("ed={ed}"));
+    }
+    path
+}
+
+/// `host` of an HTTP transport: a list (or a single string) joined with commas.
+fn http_hosts(t: &Value) -> String {
+    match &t["host"] {
+        Value::Array(h) => {
+            let h: Vec<&str> = h.iter().filter_map(Value::as_str).collect();
+            h.join(",")
+        }
+        Value::String(h) => h.clone(),
+        _ => String::new(),
+    }
+}
+
 fn transport_query(q: &mut Q, o: &Value) {
     let t = &o["transport"];
     match s(t, "type") {
         "ws" => {
             q.add("type", "ws");
-            let mut path = s(t, "path").to_owned();
-            if let Some(ed) = t["max_early_data"].as_u64().filter(|n| *n > 0) {
-                path = format!("{path}?ed={ed}");
-            }
-            q.add("path", path);
+            q.add("path", ws_path(t));
             q.add("host", s(&t["headers"], "Host"));
         }
         "grpc" => {
             q.add("type", "grpc");
             q.add("serviceName", s(t, "service_name"));
         }
+        // Without TLS sing-box speaks HTTP/1.1, which Xray calls TCP with an HTTP header (`type=http` is HTTP/2).
+        "http" if !tls_enabled(o) => {
+            q.add("type", "tcp");
+            q.add("headerType", "http");
+            q.add("path", s(t, "path"));
+            q.add("host", http_hosts(t));
+            let method = s(t, "method");
+            if !method.eq_ignore_ascii_case("GET") {
+                q.add("method", method);
+            }
+        }
         "http" => {
             q.add("type", "http");
             q.add("path", s(t, "path"));
-            if let Some(h) = t["host"].as_array() {
-                let h: Vec<&str> = h.iter().filter_map(Value::as_str).collect();
-                q.add("host", h.join(","));
-            }
+            q.add("host", http_hosts(t));
         }
         "httpupgrade" => {
             q.add("type", "httpupgrade");
@@ -127,6 +159,10 @@ pub fn to_link(name: &str, o: &Value) -> Option<String> {
             )
         }
         "trojan" => {
+            // Trojan links mean TLS unless told otherwise.
+            if !tls_enabled(o) {
+                q.add("security", "none");
+            }
             tls_query(&mut q, o);
             transport_query(&mut q, o);
             format!(
@@ -139,12 +175,24 @@ pub fn to_link(name: &str, o: &Value) -> Option<String> {
         "vmess" => {
             let t = &o["transport"];
             let tls = &o["tls"];
-            let net = match s(t, "type") {
-                "" => "tcp",
-                "http" => "h2",
-                x => x,
+            // HTTP without TLS is HTTP/1.1: v2rayN's TCP with an HTTP header; with TLS it is h2.
+            let (net, header) = match s(t, "type") {
+                "" => ("tcp", "none"),
+                "http" if !tls_enabled(o) => ("tcp", "http"),
+                "http" => ("h2", "none"),
+                x => (x, "none"),
             };
-            let v = json!({
+            let (host, path) = match s(t, "type") {
+                "ws" => (s(&t["headers"], "Host").to_owned(), ws_path(t)),
+                "grpc" => (String::new(), s(t, "service_name").to_owned()),
+                "http" => (http_hosts(t), s(t, "path").to_owned()),
+                _ => (s(t, "host").to_owned(), s(t, "path").to_owned()),
+            };
+            let alpn: Vec<&str> = tls["alpn"]
+                .as_array()
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let mut v = json!({
                 "v": "2",
                 "ps": name,
                 "add": s(o, "server"),
@@ -153,13 +201,17 @@ pub fn to_link(name: &str, o: &Value) -> Option<String> {
                 "aid": o["alter_id"].as_u64().unwrap_or(0).to_string(),
                 "scy": if s(o, "security").is_empty() { "auto" } else { s(o, "security") },
                 "net": net,
-                "type": "none",
-                "host": if net == "ws" { s(&t["headers"], "Host").to_owned() } else { t["host"].as_array().and_then(|a| a.first()).and_then(Value::as_str).or(t["host"].as_str()).unwrap_or_default().to_owned() },
-                "path": if net == "grpc" { s(t, "service_name") } else { s(t, "path") },
-                "tls": if tls["enabled"].as_bool().unwrap_or(false) { "tls" } else { "" },
+                "type": header,
+                "host": host,
+                "path": path,
+                "tls": if tls_enabled(o) { "tls" } else { "" },
                 "sni": s(tls, "server_name"),
+                "alpn": alpn.join(","),
                 "fp": s(&tls["utls"], "fingerprint"),
             });
+            if tls["insecure"].as_bool().unwrap_or(false) {
+                v["allowInsecure"] = "1".into();
+            }
             return Some(format!(
                 "vmess://{}",
                 base64::engine::general_purpose::STANDARD.encode(v.to_string())
@@ -171,6 +223,11 @@ pub fn to_link(name: &str, o: &Value) -> Option<String> {
                     "plugin",
                     format!("{};{}", s(o, "plugin"), s(o, "plugin_opts")),
                 );
+            }
+            if o["udp_over_tcp"].as_bool().unwrap_or(false)
+                || o["udp_over_tcp"]["enabled"].as_bool().unwrap_or(false)
+            {
+                q.add("uot", "1");
             }
             let method = s(o, "method");
             let ui = if method.starts_with("2022-") {
@@ -198,6 +255,11 @@ pub fn to_link(name: &str, o: &Value) -> Option<String> {
                     .map(|r| r.replace(':', "-"))
                     .collect();
                 q.add("mport", p.join(","));
+            }
+            for (k, key) in [("upmbps", "up_mbps"), ("downmbps", "down_mbps")] {
+                if let Some(n) = o[key].as_u64().filter(|n| *n > 0) {
+                    q.add(k, n.to_string());
+                }
             }
             format!(
                 "hysteria2://{}@{}/{}",
@@ -258,4 +320,40 @@ pub fn to_link(name: &str, o: &Value) -> Option<String> {
         _ => return None,
     };
     Some(link + &frag)
+}
+
+/// A share link for a profile: `outbound` plus the helper outbounds in `extra` that its `detour` dials through.
+/// Of the chains only Shadowsocks over a ShadowTLS hop has a link form (`plugin=shadow-tls;…`); `None` for others.
+pub fn to_share_link(name: &str, o: &Value, extra: &[Value]) -> Option<String> {
+    let Some(detour) = o.get("detour").and_then(Value::as_str) else {
+        return to_link(name, o);
+    };
+    let hop = extra.iter().find(|h| s(h, "tag") == detour)?;
+    if s(o, "type") != "shadowsocks"
+        || !s(o, "plugin").is_empty()
+        || s(hop, "type") != "shadowtls"
+        || hop.get("detour").is_some()
+        || hop["server"].as_str().is_none_or(str::is_empty)
+    {
+        return None;
+    }
+    let mut opts = Vec::new();
+    let sni = s(&hop["tls"], "server_name");
+    if !sni.is_empty() {
+        opts.push(format!("host={sni}"));
+    }
+    let password = s(hop, "password");
+    if !password.is_empty() {
+        opts.push(format!("password={password}"));
+    }
+    // sing-box's default ShadowTLS version is 1.
+    opts.push(format!("version={}", hop["version"].as_u64().unwrap_or(1)));
+    let mut ss = o.clone();
+    let m = ss.as_object_mut()?;
+    m.remove("detour");
+    m.insert("server".into(), hop["server"].clone());
+    m.insert("server_port".into(), hop["server_port"].clone());
+    m.insert("plugin".into(), "shadow-tls".into());
+    m.insert("plugin_opts".into(), opts.join(";").into());
+    to_link(name, &ss)
 }

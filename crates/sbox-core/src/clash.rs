@@ -1,27 +1,135 @@
 //! Clash / Mihomo YAML `proxies:` → sing-box outbounds.
 
+use std::collections::HashMap;
+
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Map, Value, json};
 
-use crate::link::Parsed;
+use crate::link::{Parsed, parse_mbps, sni_from_host, split_early_data, wg_reserved};
 
 /// Parses a Clash YAML document; returns the converted proxies and the names of skipped ones with reasons.
 pub fn parse_yaml(text: &str) -> Result<(Vec<Parsed>, Vec<String>)> {
     let doc: Value = serde_yaml_ng::from_str(text).map_err(|e| anyhow!("YAML: {e}"))?;
-    let proxies = doc
+    let Some(proxies) = doc
         .get("proxies")
         .and_then(Value::as_array)
-        .ok_or_else(|| anyhow!("no proxies in YAML"))?;
+        .filter(|a| !a.is_empty())
+    else {
+        if doc.get("proxy-providers").is_some_and(|p| !p.is_null()) {
+            bail!("proxy-providers are not fetched; use the provider's URL as a subscription");
+        }
+        bail!("no proxies in YAML");
+    };
+    let mut floats = FloatTexts {
+        text,
+        tokens: HashMap::new(),
+    };
     let mut ok = Vec::new();
     let mut skipped = Vec::new();
     for p in proxies {
+        let mut p = p.clone();
+        let mut bad = None;
+        scalars_to_strings(&mut p, "", &mut floats, &mut bad);
         let name = p["name"].as_str().unwrap_or("?").to_owned();
-        match convert(p) {
+        let result = match bad {
+            Some(e) => Err(anyhow!(e)),
+            None => convert(&p),
+        };
+        match result {
             Ok(parsed) => ok.push(parsed),
             Err(e) => skipped.push(format!("{name}: {e}")),
         }
     }
     Ok((ok, skipped))
+}
+
+/// Mihomo reads strings written as YAML numbers (`password: 12345678`, `short-id: 12345678`) as text, and so do we:
+/// integers and booleans become their text. A float (`password: 6e47`) has lost its spelling in parsing, so it is
+/// looked up in the source; if that is ambiguous, `bad` gets an error for the proxy.
+fn scalars_to_strings(v: &mut Value, key: &str, floats: &mut FloatTexts, bad: &mut Option<String>) {
+    let text = match v {
+        Value::Object(m) => {
+            for (k, x) in m.iter_mut() {
+                scalars_to_strings(x, k, floats, bad);
+            }
+            return;
+        }
+        Value::Array(a) => {
+            for x in a {
+                scalars_to_strings(x, key, floats, bad);
+            }
+            return;
+        }
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => match (n.as_i64(), n.as_u64(), n.as_f64()) {
+            (Some(i), _, _) => i.to_string(),
+            (_, Some(u), _) => u.to_string(),
+            (_, _, Some(f)) => match floats.get(key, f) {
+                Some(t) => t,
+                None => {
+                    bad.get_or_insert_with(|| {
+                        format!("{key}: cannot read the number {n} exactly; quote it in the YAML")
+                    });
+                    return;
+                }
+            },
+            _ => return,
+        },
+        _ => return,
+    };
+    *v = Value::String(text);
+}
+
+/// The source spellings of plain scalars, by key, to recover floats.
+struct FloatTexts<'a> {
+    text: &'a str,
+    tokens: HashMap<String, Vec<&'a str>>,
+}
+
+impl FloatTexts<'_> {
+    /// The one spelling of `value` written after `key:` in the document, if there is exactly one.
+    fn get(&mut self, key: &str, value: f64) -> Option<String> {
+        let text = self.text;
+        let tokens = self
+            .tokens
+            .entry(key.to_owned())
+            .or_insert_with(|| plain_values(text, key));
+        let mut found = tokens
+            .iter()
+            .filter(|t| t.parse::<f64>().ok() == Some(value));
+        let first = *found.next()?;
+        found.all(|t| *t == first).then(|| first.to_owned())
+    }
+}
+
+/// The unquoted values written after `key:` anywhere in `text` (block or flow style).
+fn plain_values<'a>(text: &'a str, key: &str) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    if key.is_empty() {
+        return out;
+    }
+    for (i, _) in text.match_indices(key) {
+        let before = text[..i].chars().next_back();
+        if !matches!(
+            before,
+            None | Some(' ' | '\t' | '\n' | '\r' | '{' | ',' | '"' | '\'')
+        ) {
+            continue;
+        }
+        let rest = &text[i + key.len()..];
+        let rest = rest.strip_prefix(['"', '\'']).unwrap_or(rest);
+        let Some(rest) = rest.trim_start_matches([' ', '\t']).strip_prefix(':') else {
+            continue;
+        };
+        let rest = rest.trim_start_matches([' ', '\t']);
+        let end = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, ',' | '}' | ']' | '#'))
+            .unwrap_or(rest.len());
+        if end > 0 {
+            out.push(&rest[..end]);
+        }
+    }
+    out
 }
 
 pub fn looks_like_yaml(text: &str) -> bool {
@@ -63,9 +171,13 @@ fn tls(p: &Value, forced: bool, quic: bool) -> Option<Value> {
     }
     let mut t = Map::new();
     t.insert("enabled".into(), true.into());
-    if let Some(sni) = st(p, "servername").or(st(p, "sni")).or(st(p, "peer")) {
-        t.insert("server_name".into(), sni.into());
-    }
+    // Without `servername`, Mihomo takes the server name from the transport's Host header.
+    let sni = st(p, "servername")
+        .or(st(p, "sni"))
+        .or(st(p, "peer"))
+        .map(str::to_owned)
+        .or_else(|| transport_host(p).and_then(|h| sni_from_host(&h)));
+    put(&mut t, "server_name", sni);
     if boolean(p, "skip-cert-verify") {
         t.insert("insecure".into(), true.into());
     }
@@ -104,23 +216,59 @@ fn tls(p: &Value, forced: bool, quic: bool) -> Option<Value> {
     Some(t.into())
 }
 
+/// The first value of a string-or-list.
+fn first(v: &Value) -> Option<Value> {
+    str_or_list(v).into_iter().next()
+}
+
+/// The `Host` header of the proxy's ws / http / h2 transport.
+fn transport_host(p: &Value) -> Option<String> {
+    let host = match st(p, "network")? {
+        "ws" => first(&p["ws-opts"]["headers"]["Host"]),
+        "http" => first(&p["http-opts"]["headers"]["Host"]),
+        "h2" => first(&p["h2-opts"]["host"]),
+        _ => None,
+    };
+    host?.as_str().map(str::to_owned)
+}
+
 fn transport(p: &Value) -> Result<Option<Value>> {
     let net = st(p, "network").unwrap_or("tcp");
     Ok(Some(match net {
         "tcp" => return Ok(None),
         "ws" => {
             let o = &p["ws-opts"];
-            let mut t = json!({"type": "ws", "path": st(o, "path").unwrap_or("/")});
-            if let Some(h) = o.get("headers").filter(|h| h.is_object()) {
-                t["headers"] = h.clone();
+            let path = st(o, "path").unwrap_or("/");
+            let mut headers = o
+                .get("headers")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            if boolean(o, "v2ray-http-upgrade") {
+                // `v2ray-http-upgrade-fast-open` has no sing-box counterpart; it only saves a round trip.
+                let mut t = json!({"type": "httpupgrade", "path": path});
+                if let Some(h) = headers.remove("Host").as_ref().and_then(first) {
+                    t["host"] = h;
+                }
+                if !headers.is_empty() {
+                    t["headers"] = headers.into();
+                }
+                t
+            } else {
+                // Xray-style `/path?ed=2048` means early data in the Sec-WebSocket-Protocol header.
+                let (path, ed) = split_early_data(path);
+                let mut t = json!({"type": "ws", "path": path});
+                if !headers.is_empty() {
+                    t["headers"] = headers.into();
+                }
+                if let Some(n) = num(o, "max-early-data").filter(|n| *n > 0).or(ed) {
+                    t["max_early_data"] = n.into();
+                    t["early_data_header_name"] = st(o, "early-data-header-name")
+                        .unwrap_or("Sec-WebSocket-Protocol")
+                        .into();
+                }
+                t
             }
-            if let Some(n) = num(o, "max-early-data") {
-                t["max_early_data"] = n.into();
-                t["early_data_header_name"] = st(o, "early-data-header-name")
-                    .unwrap_or("Sec-WebSocket-Protocol")
-                    .into();
-            }
-            t
         }
         "grpc" => {
             json!({"type": "grpc", "service_name": st(&p["grpc-opts"], "grpc-service-name").unwrap_or_default()})
@@ -278,7 +426,9 @@ fn convert(p: &Value) -> Result<Parsed> {
                 st(p, "uuid").ok_or_else(|| anyhow!("missing uuid"))?.into(),
             );
             if let Some(enc) = st(p, "encryption").filter(|e| *e != "none") {
-                bail!("VLESS encryption {enc:?} is not supported by sing-box");
+                // Only the mode: the rest of the value is key material.
+                let mode = enc.split('.').next().unwrap_or_default();
+                bail!("VLESS encryption {mode:?} is not supported by sing-box");
             }
             put(&mut m, "flow", st(p, "flow"));
             put(&mut m, "tls", tls(p, false, false));
@@ -296,20 +446,23 @@ fn convert(p: &Value) -> Result<Parsed> {
             put(&mut m, "multiplex", mux(p));
         }
         "hysteria" => {
+            if let Some(proto) = st(p, "protocol").filter(|x| *x != "udp") {
+                bail!("hysteria protocol {proto:?} is not supported by sing-box");
+            }
             put(&mut m, "auth_str", st(p, "auth-str").or(st(p, "auth_str")));
             m.insert(
                 "up_mbps".into(),
                 st(p, "up")
-                    .and_then(mbps)
-                    .or(num(p, "up"))
+                    .or(st(p, "up-speed"))
+                    .and_then(parse_mbps)
                     .unwrap_or(10)
                     .into(),
             );
             m.insert(
                 "down_mbps".into(),
                 st(p, "down")
-                    .and_then(mbps)
-                    .or(num(p, "down"))
+                    .or(st(p, "down-speed"))
+                    .and_then(parse_mbps)
                     .unwrap_or(50)
                     .into(),
             );
@@ -328,16 +481,9 @@ fn convert(p: &Value) -> Result<Parsed> {
                     json!({"type": o, "password": st(p, "obfs-password").unwrap_or_default()}),
                 );
             }
-            put(
-                &mut m,
-                "up_mbps",
-                st(p, "up").and_then(mbps).or(num(p, "up")),
-            );
-            put(
-                &mut m,
-                "down_mbps",
-                st(p, "down").and_then(mbps).or(num(p, "down")),
-            );
+            // `fingerprint` (a certificate hash) is not mapped: see `pinSHA256` in the link importer.
+            put(&mut m, "up_mbps", st(p, "up").and_then(parse_mbps));
+            put(&mut m, "down_mbps", st(p, "down").and_then(parse_mbps));
             let pr = ports(p);
             if !pr.is_empty() {
                 m.insert("server_ports".into(), pr.into());
@@ -349,7 +495,13 @@ fn convert(p: &Value) -> Result<Parsed> {
             m.insert("tls".into(), t);
         }
         "tuic" => {
-            put(&mut m, "uuid", st(p, "uuid"));
+            let Some(uuid) = st(p, "uuid") else {
+                if st(p, "token").is_some() {
+                    bail!("TUIC v4 is not supported by sing-box");
+                }
+                bail!("missing uuid");
+            };
+            m.insert("uuid".into(), uuid.into());
             put(&mut m, "password", st(p, "password"));
             put(&mut m, "congestion_control", st(p, "congestion-controller"));
             put(&mut m, "udp_relay_mode", st(p, "udp-relay-mode"));
@@ -415,6 +567,9 @@ fn convert(p: &Value) -> Result<Parsed> {
                     }));
                 }
             }
+            if addr.is_empty() {
+                bail!("missing ip (the WireGuard interface address)");
+            }
             let mut peer = json!({
                 "address": server,
                 "port": port,
@@ -424,8 +579,22 @@ fn convert(p: &Value) -> Result<Parsed> {
             if let Some(psk) = st(p, "pre-shared-key") {
                 peer["pre_shared_key"] = psk.into();
             }
-            if let Some(r) = p.get("reserved").and_then(Value::as_array) {
-                peer["reserved"] = r.clone().into();
+            // `[1, 2, 3]`, or the three bytes in base64 (`U4An`).
+            let reserved = match p.get("reserved") {
+                Some(Value::Array(a)) => a
+                    .iter()
+                    .map(|x| {
+                        x.as_u64()
+                            .or_else(|| x.as_str()?.trim().parse().ok())
+                            .filter(|b| *b <= 255)
+                    })
+                    .collect::<Option<Vec<u64>>>()
+                    .filter(|b| b.len() == 3),
+                Some(Value::String(s)) => wg_reserved(s),
+                _ => None,
+            };
+            if let Some(r) = reserved {
+                peer["reserved"] = r.into();
             }
             let mut w = Map::new();
             w.insert("type".into(), "wireguard".into());
@@ -451,11 +620,6 @@ fn convert(p: &Value) -> Result<Parsed> {
         outbound: m.into(),
         extra,
     })
-}
-
-fn mbps(s: &str) -> Option<u64> {
-    let d: String = s.chars().take_while(char::is_ascii_digit).collect();
-    d.parse().ok()
 }
 
 #[cfg(test)]
@@ -498,5 +662,125 @@ proxies:
         assert_eq!(ok[3].outbound["up_mbps"], 30);
         assert_eq!(ok[4].outbound["congestion_control"], "bbr");
         assert_eq!(ok[5].outbound["address"], json!(["172.16.0.2/32"]));
+    }
+
+    fn one(proxy: &str) -> Result<Parsed, String> {
+        let (mut ok, skipped) = parse_yaml(&format!("proxies:\n  - {proxy}\n")).unwrap();
+        match (ok.pop(), skipped.first()) {
+            (Some(p), None) => Ok(p),
+            (_, Some(e)) => Err(e.clone()),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn numbers_are_read_as_text() {
+        let yaml = r#"
+proxies:
+  - {name: 12345, type: ss, server: 1.2.3.4, port: 8388, cipher: aes-128-gcm, password: 12345678}
+  - {name: r, type: vless, server: r.com, port: 443, uuid: bf000d23-0752-40b4-affe-68f7707a9661, tls: true, reality-opts: {public-key: pk, short-id: 12345678}}
+  - name: f
+    type: trojan
+    server: t.com
+    port: 443
+    password: 6e47
+  - {name: b, type: hysteria2, server: h.com, port: 443, password: true, obfs: salamander, obfs-password: 42}
+"#;
+        let (ok, skipped) = parse_yaml(yaml).unwrap();
+        assert!(skipped.is_empty(), "{skipped:?}");
+        assert_eq!(ok[0].name, "12345");
+        assert_eq!(ok[0].outbound["password"], "12345678");
+        assert_eq!(ok[1].outbound["tls"]["reality"]["short_id"], "12345678");
+        assert_eq!(ok[2].outbound["password"], "6e47");
+        assert_eq!(ok[3].outbound["password"], "true");
+        assert_eq!(ok[3].outbound["obfs"]["password"], "42");
+        // Two spellings of the same float cannot be told apart: an error, not a wrong password.
+        let yaml = "proxies:\n  - {name: a, type: trojan, server: t.com, port: 443, password: 6e47}\n  - {name: b, type: trojan, server: t.com, port: 443, password: 6.0e47}\n";
+        let (ok, skipped) = parse_yaml(yaml).unwrap();
+        assert!(ok.is_empty());
+        assert_eq!(skipped.len(), 2);
+        assert!(skipped[0].contains("quote it"), "{skipped:?}");
+    }
+
+    #[test]
+    fn ws_variants() {
+        let p = one("{name: hu, type: vless, server: 1.2.3.4, port: 443, uuid: u, tls: true, network: ws, ws-opts: {path: /up, headers: {Host: cdn.a.com}, v2ray-http-upgrade: true, v2ray-http-upgrade-fast-open: true}}").unwrap();
+        assert_eq!(
+            p.outbound["transport"],
+            json!({"type": "httpupgrade", "path": "/up", "host": "cdn.a.com"})
+        );
+        assert_eq!(p.outbound["tls"]["server_name"], "cdn.a.com");
+        let p = one("{name: ed, type: vmess, server: 1.2.3.4, port: 80, uuid: u, network: ws, ws-opts: {path: \"/ws?ed=2048\"}}").unwrap();
+        let t = &p.outbound["transport"];
+        assert_eq!(t["path"], "/ws");
+        assert_eq!(t["max_early_data"], 2048);
+        assert_eq!(t["early_data_header_name"], "Sec-WebSocket-Protocol");
+    }
+
+    #[test]
+    fn sni_falls_back_to_transport_host() {
+        let p = one("{name: a, type: vmess, server: 1.2.3.4, port: 443, uuid: u, tls: true, network: ws, ws-opts: {headers: {Host: cdn.a.com}}}").unwrap();
+        assert_eq!(p.outbound["tls"]["server_name"], "cdn.a.com");
+        let p = one("{name: a, type: vmess, server: 1.2.3.4, port: 443, uuid: u, tls: true, servername: s.com, network: ws, ws-opts: {headers: {Host: cdn.a.com}}}").unwrap();
+        assert_eq!(p.outbound["tls"]["server_name"], "s.com");
+        let p = one("{name: a, type: vless, server: 1.2.3.4, port: 443, uuid: u, tls: true, network: h2, h2-opts: {host: [h2.a.com, x.com], path: /}}").unwrap();
+        assert_eq!(p.outbound["tls"]["server_name"], "h2.a.com");
+        let p = one("{name: a, type: vmess, server: 1.2.3.4, port: 443, uuid: u, tls: true, network: http, http-opts: {headers: {Host: [h.a.com]}}}").unwrap();
+        assert_eq!(p.outbound["tls"]["server_name"], "h.a.com");
+        // Never an IP address, and nothing for plain TCP.
+        let p = one("{name: a, type: vmess, server: 1.2.3.4, port: 443, uuid: u, tls: true, network: ws, ws-opts: {headers: {Host: 5.6.7.8}}}").unwrap();
+        assert!(p.outbound["tls"].get("server_name").is_none());
+        let p = one("{name: a, type: trojan, server: 1.2.3.4, port: 443, password: p}").unwrap();
+        assert!(p.outbound["tls"].get("server_name").is_none());
+    }
+
+    #[test]
+    fn unsupported_by_sing_box_is_an_error() {
+        let e = one("{name: t4, type: tuic, server: t.com, port: 443, token: abc}").unwrap_err();
+        assert!(e.contains("TUIC v4 is not supported by sing-box"), "{e}");
+        let e = one("{name: w, type: wireguard, server: 1.1.1.1, port: 2408, private-key: k, public-key: pk}")
+            .unwrap_err();
+        assert!(e.contains("missing ip"), "{e}");
+        for proto in ["faketcp", "wechat-video"] {
+            let e = one(&format!(
+                "{{name: h, type: hysteria, server: h.com, port: 443, auth-str: a, protocol: {proto}}}"
+            ))
+            .unwrap_err();
+            assert!(e.contains(proto), "{e}");
+        }
+        assert!(
+            one("{name: h, type: hysteria, server: h.com, port: 443, auth-str: a, protocol: udp}")
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn wireguard_reserved_forms() {
+        let wg = "{name: w, type: wireguard, server: 1.1.1.1, port: 2408, ip: 172.16.0.2, ipv6: fd01::2, private-key: k, public-key: pk, reserved: ";
+        let p = one(&format!("{wg}U4An}}")).unwrap();
+        assert_eq!(p.outbound["peers"][0]["reserved"], json!([83, 128, 39]));
+        assert_eq!(
+            p.outbound["address"],
+            json!(["172.16.0.2/32", "fd01::2/128"])
+        );
+        let p = one(&format!("{wg}[0, 128, 255]}}")).unwrap();
+        assert_eq!(p.outbound["peers"][0]["reserved"], json!([0, 128, 255]));
+    }
+
+    #[test]
+    fn bandwidth_units() {
+        let p = one("{name: h, type: hysteria2, server: h.com, port: 443, password: p, up: \"1 Gbps\", down: \"10 MBps\"}").unwrap();
+        assert_eq!(p.outbound["up_mbps"], 1000);
+        assert_eq!(p.outbound["down_mbps"], 80);
+        let p = one("{name: h, type: hysteria, server: h.com, port: 443, auth-str: a, up: 30, down: \"500 Kbps\"}").unwrap();
+        assert_eq!(p.outbound["up_mbps"], 30);
+        assert_eq!(p.outbound["down_mbps"], 1);
+    }
+
+    #[test]
+    fn providers_only() {
+        let yaml = "proxy-providers:\n  p1:\n    type: http\n    url: https://example.com/sub\nproxy-groups:\n  - name: g\n    type: select\n    proxies: [DIRECT]\n";
+        let e = parse_yaml(yaml).unwrap_err().to_string();
+        assert!(e.contains("proxy-providers are not fetched"), "{e}");
     }
 }
